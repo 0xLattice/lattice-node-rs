@@ -1046,7 +1046,7 @@ impl Host {
             // Swift answers held side headers that the body window will not
             // execute. This acknowledges weighing, not a validation verdict.
             let side = self.chain.tree().contains(&cid)
-                && !self.chain.tree().canonical_path().contains(&cid)
+                && !self.chain.tree().is_canonical(&cid)
                 && !crate::core::body::fork_children(self.chain.tree()).contains(&cid);
             let accepted = executed || (side && !self.chain.tree().is_excluded_root(&cid));
             if !accepted && !self.chain.tree().is_excluded_root(&cid) {

@@ -44,8 +44,8 @@ fn by_weight(tree: &ChainTree, mut hashes: Vec<String>) -> Vec<String> {
 pub fn best_window(tree: &ChainTree, count: usize) -> Vec<String> {
     let start = tree
         .executed_prefix()
-        .and_then(|prefix| tree.canonical_path().iter().position(|h| h == prefix))
-        .map(|i| i + 1)
+        .and_then(|prefix| tree.height(prefix))
+        .map(|height| height as usize + 1)
         .unwrap_or(0);
     tree.canonical_path()
         .iter()

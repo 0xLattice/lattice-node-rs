@@ -78,25 +78,28 @@ fn utf8(bytes: &[u8]) -> Result<Cow<'_, [u8]>, ()> {
     }
     let text = if width == 2 {
         let words: Vec<_> = bytes
-            .chunks_exact(2)
+            .as_chunks()
+            .0
+            .iter()
             .map(|b| {
                 if little {
-                    u16::from_le_bytes([b[0], b[1]])
+                    u16::from_le_bytes(*b)
                 } else {
-                    u16::from_be_bytes([b[0], b[1]])
+                    u16::from_be_bytes(*b)
                 }
             })
             .collect();
         String::from_utf16(&words).map_err(|_| ())?
     } else {
         bytes
-            .chunks_exact(4)
+            .as_chunks()
+            .0
+            .iter()
             .map(|b| {
-                let raw: [u8; 4] = b.try_into().unwrap();
                 char::from_u32(if little {
-                    u32::from_le_bytes(raw)
+                    u32::from_le_bytes(*b)
                 } else {
-                    u32::from_be_bytes(raw)
+                    u32::from_be_bytes(*b)
                 })
                 .ok_or(())
             })

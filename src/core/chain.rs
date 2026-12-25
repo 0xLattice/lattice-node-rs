@@ -7,7 +7,7 @@ use super::{
     sync::*,
 };
 use crate::storage::*;
-use lattice_block_tree::ChainTree;
+use lattice_block_tree::{ChainFact, ChainTree};
 use lattice_cashew::FlatDictionary;
 use lattice_primitives::{Block, BlockHeader, ChainRuntimeContext};
 use std::sync::Arc;
@@ -98,6 +98,7 @@ impl RootChainCore {
         &self.sync
     }
     pub fn peer_ready(&mut self, peer: PeerId, now: i64) -> ChainEffects {
+        self.bodies.provider_joined();
         let turn = self.sync.peer_ready(peer, now);
         self.finish(turn, now)
     }
@@ -289,6 +290,11 @@ impl RootChainCore {
         self.tree = tree;
         self.sync = sync;
         self.headers = headers;
+        for fact in turn.facts.iter().flat_map(|batch| batch.facts()) {
+            if let ChainFact::Block(block) = fact {
+                self.bodies.wake_parent(&self.tree, &block.block_hash);
+            }
+        }
         let mut effects = self.finish(turn.sync, now);
         effects.headers = turn.effects;
         Ok(effects)
@@ -313,7 +319,7 @@ impl RootChainCore {
         self.commit_header_turn(tree, sync, headers, turn, now)
     }
     pub fn body_arrived(&mut self, cid: &str, now: i64) -> ChainEffects {
-        self.bodies.body_fetched(cid);
+        self.bodies.body_fetched(&self.tree, cid);
         self.finish(SyncTurn::default(), now)
     }
     pub(crate) fn wanted_root_bodies(&self) -> std::collections::BTreeSet<String> {

@@ -32,14 +32,14 @@ fn unexecuted_root_window_connects_in_parent_order() {
             .iter()
             .any(|e| matches!(e,BodyEffect::Fetch(c) if c==&cid("r")))
     );
-    pipeline.body_fetched(&cid("c"));
+    pipeline.body_fetched(&tree, &cid("c"));
     assert!(
         !pipeline
             .schedule(&tree, 4, 1)
             .iter()
             .any(|e| matches!(e, BodyEffect::Connect(_)))
     );
-    pipeline.body_fetched(&cid("r"));
+    pipeline.body_fetched(&tree, &cid("r"));
     let jobs = pipeline.schedule(&tree, 4, 2);
     assert!(
         jobs.iter()
@@ -57,7 +57,7 @@ fn availability_retry_is_not_an_invalidity_verdict() {
     let tree = tree();
     let mut pipeline = BodyPipeline::default();
     pipeline.schedule(&tree, 4, 0);
-    pipeline.body_fetched(&cid("r"));
+    pipeline.body_fetched(&tree, &cid("r"));
     pipeline.schedule(&tree, 4, 1);
     pipeline.park_unavailable(&cid("r"), 2, 100, 500);
     assert!(
@@ -74,4 +74,30 @@ fn availability_retry_is_not_an_invalidity_verdict() {
     );
     assert!(!tree.is_excluded_root(&cid("r")));
     assert_eq!(pipeline.next_retry(2), Some(102));
+}
+
+fn asks(pipeline: &mut BodyPipeline, tree: &ChainTree, now: i64) -> bool {
+    pipeline
+        .schedule(tree, 4, now)
+        .iter()
+        .any(|e| matches!(e, BodyEffect::Fetch(c) if c == &cid("r")))
+}
+/// A node started before any peer connects fails its first downloads. It asks
+/// again after a wait, and at once when a peer connects.
+#[test]
+fn a_failed_download_is_asked_for_again() {
+    let tree = tree();
+    let mut pipeline = BodyPipeline::default();
+    assert!(asks(&mut pipeline, &tree, 0));
+    pipeline.park_unavailable(&cid("r"), 0, 100, 500);
+    assert!(!asks(&mut pipeline, &tree, 99));
+    assert!(asks(&mut pipeline, &tree, 100));
+    pipeline.park_unavailable(&cid("r"), 100, 100, 500);
+    assert!(!asks(&mut pipeline, &tree, 101));
+    pipeline.provider_joined();
+    assert!(asks(&mut pipeline, &tree, 101));
+    // A peer that joins while the download runs counts too.
+    pipeline.provider_joined();
+    pipeline.park_unavailable(&cid("r"), 102, 100, 500);
+    assert!(asks(&mut pipeline, &tree, 102));
 }

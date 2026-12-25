@@ -187,9 +187,13 @@ impl ChildChainCore {
         self.refresh_finality();
         let mut next = self.sync.clone();
         let mut turn = match admitted {
-            HeaderImport::Applied(update) => next
-                .publish_durable(&update.batches, false)
-                .map_err(|e| StoreError::Corrupt(e.into()))?,
+            HeaderImport::Applied(update) => {
+                for cid in &update.weighed {
+                    self.bodies.wake_parent(&self.tree, cid);
+                }
+                next.publish_durable(&update.batches, false)
+                    .map_err(|e| StoreError::Corrupt(e.into()))?
+            }
             HeaderImport::Duplicate => SyncTurn::default(),
         };
         let log = next.log.clone();
@@ -205,6 +209,7 @@ impl ChildChainCore {
         Ok(self.finish(turn, now))
     }
     pub fn peer_ready(&mut self, peer: PeerId, now: i64) -> ChainEffects {
+        self.bodies.provider_joined();
         let turn = self.sync.peer_ready(peer, now);
         self.finish(turn, now)
     }
@@ -434,7 +439,7 @@ impl ChildChainCore {
         self.execution_result(verified.block_cid(), result, now)
     }
     pub fn body_arrived(&mut self, cid: &str, now: i64) -> ChainEffects {
-        self.bodies.body_fetched(cid);
+        self.bodies.body_fetched(&self.tree, cid);
         self.finish(SyncTurn::default(), now)
     }
     pub fn body_unavailable(&mut self, cid: &str, now: i64) -> ChainEffects {

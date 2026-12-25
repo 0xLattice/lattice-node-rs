@@ -8,11 +8,6 @@ pub struct Parked {
     pub not_before: i64,
     pub attempts: u32,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct TreeMark {
-    act_on: String,
-    window: Vec<String>,
-}
 #[derive(Debug, Clone, Default)]
 pub struct BodyPipeline {
     pub requested: BTreeSet<String>,
@@ -20,7 +15,9 @@ pub struct BodyPipeline {
     pub connecting: Option<String>,
     pub parked: BTreeMap<String, Parked>,
     pub awaiting_parent: BTreeMap<String, CrossChainEvidenceRequirement>,
-    seen: Option<TreeMark>,
+    /// Requested bodies woken while their fetch ran: one that then ends
+    /// unavailable is asked for again at once.
+    woken: BTreeSet<String>,
 }
 #[derive(Debug, Clone)]
 pub enum BodyEffect {
@@ -128,9 +125,36 @@ impl BodyPipeline {
             .filter(|t| *t > now)
             .min()
     }
-    pub fn body_fetched(&mut self, cid: &str) {
+    pub fn body_fetched(&mut self, tree: &ChainTree, cid: &str) {
+        self.woken.remove(cid);
         if self.requested.remove(cid) {
             self.arrived.insert(cid.into());
+            self.wake_parent(tree, cid);
+        }
+    }
+    /// Whoever built on a block held its body, so a block that is weighed or
+    /// arrives ends its parent's wait. A hint, never a verdict.
+    pub fn wake_parent(&mut self, tree: &ChainTree, cid: &str) {
+        if let Some(parent) = tree.parent(cid) {
+            self.end_wait(parent);
+        }
+    }
+    /// A peer that may hold this level's content connected: every waiting
+    /// body is asked for again at once.
+    pub fn provider_joined(&mut self) {
+        let waiting: BTreeSet<_> = self.parked.keys().chain(&self.requested).cloned().collect();
+        for cid in waiting {
+            self.end_wait(&cid);
+        }
+    }
+    /// The attempts are kept, so a body that fails again waits as long as it
+    /// would have.
+    fn end_wait(&mut self, cid: &str) {
+        if self.requested.contains(cid) {
+            self.woken.insert(cid.into());
+        }
+        if let Some(parked) = self.parked.get_mut(cid) {
+            parked.not_before = 0;
         }
     }
     pub fn parent_facts_present(&mut self, blocks: &[String]) {
@@ -138,8 +162,10 @@ impl BodyPipeline {
             self.awaiting_parent.remove(cid);
         }
     }
-    /// Availability failure only: no invalidity fact and no peer blame.
+    /// Availability failure only: no invalidity fact and no peer blame. The
+    /// body is no longer requested, so it is asked for again after the wait.
     pub fn park_unavailable(&mut self, cid: &str, now: i64, base: i64, cap: i64) {
+        self.requested.remove(cid);
         if self.connecting.as_deref() == Some(cid) {
             self.connecting = None
         }
@@ -159,6 +185,9 @@ impl BodyPipeline {
                 attempts,
             },
         );
+        if self.woken.remove(cid) {
+            self.end_wait(cid);
+        }
     }
     pub fn await_parent(&mut self, cid: String, requirement: CrossChainEvidenceRequirement) {
         if self.connecting.as_deref() == Some(&cid) {
@@ -176,14 +205,6 @@ impl BodyPipeline {
     pub fn schedule(&mut self, tree: &ChainTree, count: usize, now: i64) -> Vec<BodyEffect> {
         let window = body_window(tree, count);
         let wanted: BTreeSet<_> = window.iter().cloned().collect();
-        let mark = TreeMark {
-            act_on: tree.heaviest_executed_tip(&BTreeSet::new()),
-            window: best_window(tree, count),
-        };
-        if self.seen.as_ref() != Some(&mark) {
-            self.seen = Some(mark);
-            self.parked.clear();
-        }
         let mut effects: Vec<_> = self
             .requested
             .difference(&wanted)
@@ -191,6 +212,7 @@ impl BodyPipeline {
             .map(BodyEffect::Cancel)
             .collect();
         self.requested.retain(|cid| wanted.contains(cid));
+        self.woken.retain(|cid| wanted.contains(cid));
         self.arrived.retain(|cid| wanted.contains(cid));
         self.parked.retain(|cid, _| wanted.contains(cid));
         self.awaiting_parent.retain(|cid, _| wanted.contains(cid));

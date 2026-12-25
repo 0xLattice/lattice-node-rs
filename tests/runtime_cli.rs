@@ -221,3 +221,48 @@ fn startup_refuses_public_identity_and_fifo_without_creating_node_storage() {
         assert!(!dir.path().join("data").exists());
     }
 }
+
+#[test]
+fn a_node_told_nothing_runs_the_public_chain_and_stops_when_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("node.json");
+    let settings = |extra: Value| {
+        let mut all = json!({"directory":"data","identityKey":"identity.key","listen":"127.0.0.1:0","rpc":"127.0.0.1:0","webSocketPort":0});
+        all.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        std::fs::write(&config, all.to_string()).unwrap();
+    };
+    // It would dial the public seeds, which a test must not.
+    settings(json!({}));
+    let refused = Command::new(env!("CARGO_BIN_EXE_lattice-node"))
+        .arg("--config")
+        .arg(&config)
+        .env("LATTICE_FORBID_DEFAULT_PEERS", "1")
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("LATTICE_FORBID_DEFAULT_PEERS"));
+
+    settings(json!({"seeds":[]}));
+    let (mut process, ready) = spawn(&config);
+    let address = ready["rpc"].as_str().unwrap();
+    let cookie = std::fs::read_to_string(dir.path().join("data/.cookie")).unwrap();
+    let (code, status) = rpc(address, "/status", None, &cookie);
+    assert_eq!(code, 200);
+    assert_eq!(
+        status["tipCID"],
+        "bafyreiggtg4ezifboyekbf4gxst2jr3mpjqcxsbmopy7w6fp46g4ngpgxa"
+    );
+    let (code, answer) = rpc(address, "/stop", Some(json!({})), &cookie);
+    assert_eq!((code, answer), (202, json!({"stopping":true})));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = process.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "the node did not stop");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success());
+}

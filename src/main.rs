@@ -9,6 +9,7 @@ use lattice_node::runtime::{
         DiscoveryConfig, FinalityWindows, HostConfig, HostHandle,
         start_with_hosted_overlay_configuration,
     },
+    nexus,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -33,7 +34,9 @@ struct Config {
     state: lattice_node::storage::StateRetention,
     #[serde(default)]
     block_bodies: lattice_node::storage::BodyRetention,
-    genesis_cid: String,
+    /// The public Nexus chain, unless another is named.
+    #[serde(default)]
+    genesis_cid: Option<String>,
     #[serde(default)]
     finality_window: Option<u64>,
     #[serde(default)]
@@ -65,12 +68,14 @@ struct Config {
     public_read_rates: lattice_node::runtime::public_rate::RateLimits,
     #[serde(default)]
     allowed_origins: BTreeSet<String>,
+    /// With none of these three, the public chain's own seeds; an empty list
+    /// means no peers.
     #[serde(default)]
-    seeds: Vec<Seed>,
+    seeds: Option<Vec<Seed>>,
     #[serde(default)]
-    seed_peers: Vec<Seed>,
+    seed_peers: Option<Vec<Seed>>,
     #[serde(default)]
-    fixed_seed_peers: Vec<Seed>,
+    fixed_seed_peers: Option<Vec<Seed>>,
     #[serde(default)]
     host_chain: Vec<String>,
     #[serde(default)]
@@ -161,13 +166,22 @@ fn read_bounded(path: &Path, limit: usize) -> anyhow::Result<Vec<u8>> {
     }
     Ok(bytes)
 }
-struct Backend(HostHandle, f64);
+struct Backend(HostHandle, f64, Arc<tokio::sync::Notify>);
 impl RpcBackend for Backend {
     fn metrics(&self) -> Option<String> {
         Some(self.0.metrics(self.1))
     }
     fn mining_events(&self) -> Option<futures_util::stream::BoxStream<'static, String>> {
         Some(self.0.mining_events())
+    }
+    fn stop(&self) -> bool {
+        let asked = self.2.clone();
+        // Answered first: the stop begins once this reply is on its way.
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            asked.notify_one();
+        });
+        true
     }
     fn health(&self, route: String) -> RpcFuture {
         let value = self.0.health(&route);
@@ -233,7 +247,18 @@ async fn main() -> anyhow::Result<()> {
     if !config.rpc.ip().is_loopback() {
         bail!("operator RPC must bind a loopback address");
     }
-    lattice_cashew::canonical_cid(&config.genesis_cid).context("invalid genesis CID")?;
+    let genesis_cid = config
+        .genesis_cid
+        .unwrap_or_else(|| nexus::GENESIS_CID.into());
+    lattice_cashew::canonical_cid(&genesis_cid).context("invalid genesis CID")?;
+    let public = genesis_cid == nexus::GENESIS_CID;
+    let default_peers = public
+        && config.seeds.is_none()
+        && config.seed_peers.is_none()
+        && config.fixed_seed_peers.is_none();
+    if default_peers && std::env::var("LATTICE_FORBID_DEFAULT_PEERS").is_ok_and(|v| v == "1") {
+        bail!("LATTICE_FORBID_DEFAULT_PEERS is set: name peers, or none with \"seeds\": []");
+    }
     let directory = resolve(base, &config.directory);
     let key = identity::load_or_create(&resolve(base, &config.identity_key))?;
     let mut volumes: Vec<SerializedVolume> = Vec::new();
@@ -242,6 +267,9 @@ async fn main() -> anyhow::Result<()> {
             serde_json::from_slice(&read_bounded(&resolve(base, &file), 64 << 20)?)
                 .context("invalid bootstrap volumes")?;
         volumes.append(&mut batch);
+    }
+    if public && volumes.is_empty() {
+        volumes = nexus::genesis_volumes()?;
     }
     let endpoint = |s: Seed| -> anyhow::Result<PeerEndpoint> {
         if s.host.is_empty()
@@ -259,19 +287,28 @@ async fn main() -> anyhow::Result<()> {
     };
     let seeds = config
         .seeds
+        .unwrap_or_default()
         .into_iter()
         .map(endpoint)
         .collect::<anyhow::Result<Vec<_>>>()?;
     let seed_peers = config
         .seed_peers
+        .unwrap_or_default()
         .into_iter()
         .map(endpoint)
         .collect::<anyhow::Result<Vec<_>>>()?;
     let fixed_seed_peers = config
         .fixed_seed_peers
+        .unwrap_or_default()
         .into_iter()
         .map(endpoint)
         .collect::<anyhow::Result<Vec<_>>>()?;
+    let (seed_peers, fixed_seed_peers) = if default_peers {
+        let [named, fixed] = nexus::seeds();
+        (named, fixed)
+    } else {
+        (seed_peers, fixed_seed_peers)
+    };
     let assignment_path = |entry: String| match entry.split_once('=') {
         Some((chain, file)) => format!("{}={}", chain, resolve(base, Path::new(file)).display()),
         None => entry,
@@ -303,7 +340,7 @@ async fn main() -> anyhow::Result<()> {
     let mut host = start_with_hosted_overlay_configuration(
         HostConfig {
             directory: directory.clone(),
-            genesis_cid: config.genesis_cid,
+            genesis_cid,
             bootstrap_volumes: volumes,
             signing_key: key,
             listen: config.listen,
@@ -361,8 +398,13 @@ async fn main() -> anyhow::Result<()> {
             return Err(error);
         }
     };
+    let stop_asked = Arc::new(tokio::sync::Notify::new());
     let app = api::router(
-        Arc::new(Backend(host.handle.clone(), process_start_time)),
+        Arc::new(Backend(
+            host.handle.clone(),
+            process_start_time,
+            stop_asked.clone(),
+        )),
         cookie.clone(),
     );
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -378,7 +420,11 @@ async fn main() -> anyhow::Result<()> {
         .map(|listener| listener.local_addr())
         .transpose()?;
     let public_app = lattice_node::runtime::public_api::router_with_fetch_budget(
-        Arc::new(Backend(host.handle.clone(), process_start_time)),
+        Arc::new(Backend(
+            host.handle.clone(),
+            process_start_time,
+            stop_asked.clone(),
+        )),
         config.public_read_rates,
         config.public_submit,
         config.public_read_fetches,
@@ -410,7 +456,7 @@ async fn main() -> anyhow::Result<()> {
         Http(Result<std::io::Result<()>, tokio::task::JoinError>),
         PublicHttp(Result<std::io::Result<()>, tokio::task::JoinError>),
     }
-    let end = tokio::select! {r=stop_signal()=>End::Signal(r),r=&mut host.task=>End::Host(r),r=&mut server=>End::Http(r),r=&mut public_server=>End::PublicHttp(r)};
+    let end = tokio::select! {r=stop_signal()=>End::Signal(r),_=stop_asked.notified()=>End::Signal(Ok(())),r=&mut host.task=>End::Host(r),r=&mut server=>End::Http(r),r=&mut public_server=>End::PublicHttp(r)};
     let _ = stop.send(());
     let _ = public_stop.send(());
     let _ = host.handle.shutdown().await;

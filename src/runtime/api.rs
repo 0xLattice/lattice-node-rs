@@ -42,6 +42,10 @@ pub trait RpcBackend: Send + Sync + 'static {
     fn mining_events(&self) -> Option<futures_util::stream::BoxStream<'static, String>> {
         None
     }
+    /// Asks the node to stop, as a signal would. False where it cannot.
+    fn stop(&self) -> bool {
+        false
+    }
     fn remote_volume(&self, _cid: String) -> VolumeFuture {
         Box::pin(async { Ok(None) })
     }
@@ -213,6 +217,15 @@ async fn authorized(state: &ApiState, request: Request) -> Response {
         return Sse::new(events)
             .keep_alive(KeepAlive::new().text("keepalive"))
             .into_response();
+    }
+    if path == "/stop" {
+        if method != Method::POST {
+            return error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+        }
+        if !state.backend.stop() {
+            return error(StatusCode::NOT_FOUND, "unknown route");
+        }
+        return (StatusCode::ACCEPTED, axum::Json(json!({"stopping":true}))).into_response();
     }
     serve(&state.backend, &state.slots, request).await
 }

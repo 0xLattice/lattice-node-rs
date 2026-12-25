@@ -2,6 +2,7 @@ pub mod handshake;
 pub mod template;
 
 pub mod network;
+pub mod nexus;
 
 pub mod api;
 pub mod host;

@@ -198,6 +198,7 @@ async fn root_reads_operator_pins_binary_archive_and_credit_survive_restart() {
         })
         .unwrap(),
         signatures: BTreeMap::new(),
+        byte_string_keys: Default::default(),
     })
     .unwrap();
     let volumes = lattice_cashew::volume::serialize_recursive(&tx, &()).unwrap();

@@ -135,6 +135,8 @@ struct Entry {
     growth: usize,
     weight: usize,
     claims: BTreeSet<String>,
+    /// The write claims of the keys it asserts.
+    asserts: BTreeSet<String>,
     debits: BTreeMap<String, u64>,
     fee: WorkSum,
 }
@@ -143,6 +145,7 @@ pub struct Mempool {
     limits: MempoolLimits,
     entries: BTreeMap<String, Entry>,
     claimants: BTreeMap<String, String>,
+    asserters: BTreeMap<String, BTreeSet<String>>,
     committed: BTreeMap<String, u64>,
     byte_count: usize,
     version: u64,
@@ -195,6 +198,7 @@ impl Mempool {
             limits,
             entries: BTreeMap::new(),
             claimants: BTreeMap::new(),
+            asserters: BTreeMap::new(),
             committed: BTreeMap::new(),
             byte_count: 0,
             version: 0,
@@ -239,12 +243,21 @@ impl Mempool {
                 .collect(),
         )
     }
+    /// The keys a transaction asserts, as the write claims they share: as in a
+    /// block, asserts of a key go together, and a write of it goes alone.
+    pub fn asserts(body: &TransactionBody) -> BTreeSet<String> {
+        body.actions
+            .iter()
+            .filter(|a| a.is_assert())
+            .map(|a| format!("action:{}", a.key))
+            .collect()
+    }
     pub fn claims(body: &TransactionBody) -> BTreeSet<String> {
         let mut claims = BTreeSet::new();
         if let Some(s) = body.signers.first() {
             claims.insert(format!("nonce:{s}:{}", body.nonce));
         }
-        for a in &body.actions {
+        for a in body.actions.iter().filter(|a| !a.is_assert()) {
             claims.insert(format!("action:{}", a.key));
         }
         for a in &body.deposit_actions {
@@ -368,6 +381,7 @@ impl Mempool {
             growth,
             weight: FeeWeight::new(spec).of(size, growth),
             claims: Self::claims(body),
+            asserts: Self::asserts(body),
             debits,
             fee: surplus,
         })
@@ -480,10 +494,16 @@ impl Mempool {
             return Err(TooLarge);
         }
         let mut displaced = BTreeMap::new();
-        for claim in &entry.claims {
-            if let Some(holder) = self.claimants.get(claim)
-                && let Some(existing) = self.entries.get(holder)
-            {
+        let writers = entry.claims.union(&entry.asserts);
+        let holders = writers.filter_map(|claim| self.claimants.get(claim)).chain(
+            entry
+                .claims
+                .iter()
+                .filter_map(|claim| self.asserters.get(claim))
+                .flatten(),
+        );
+        for holder in holders {
+            if let Some(existing) = self.entries.get(holder) {
                 displaced.insert(holder.clone(), existing.clone());
             }
         }
@@ -569,6 +589,12 @@ impl Mempool {
         for claim in &entry.claims {
             self.claimants.insert(claim.clone(), entry.item.cid.clone());
         }
+        for claim in &entry.asserts {
+            self.asserters
+                .entry(claim.clone())
+                .or_default()
+                .insert(entry.item.cid.clone());
+        }
         for (account, debit) in &entry.debits {
             *self.committed.entry(account.clone()).or_default() += debit;
         }
@@ -581,6 +607,14 @@ impl Mempool {
         for c in e.claims {
             if self.claimants.get(&c).is_some_and(|held| held == cid) {
                 self.claimants.remove(&c);
+            }
+        }
+        for c in e.asserts {
+            if let Some(held) = self.asserters.get_mut(&c) {
+                held.remove(cid);
+                if held.is_empty() {
+                    self.asserters.remove(&c);
+                }
             }
         }
         for (a, d) in e.debits {

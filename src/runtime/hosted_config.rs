@@ -80,9 +80,7 @@ pub fn check_premine(
                 path.join("/")
             )));
         }
-        let signed = transaction
-            .normalized_signatures()
-            .filter(|s| !s.is_empty());
+        let signed = transaction.signatures_in_form().filter(|s| !s.is_empty());
         let valid = signed.as_ref().is_some_and(|signatures| {
             let preimage =
                 signing_preimage(&transaction.body.raw_cid, &body.chain_path, body.nonce);

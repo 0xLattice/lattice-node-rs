@@ -571,6 +571,7 @@ fn child_execution_requires_real_parent_facts_in_addition_to_carrier_proof() {
                 Volume::new(Transaction {
                     body: Header::new(body).unwrap(),
                     signatures: BTreeMap::new(),
+                    byte_string_keys: Default::default(),
                 })
                 .unwrap(),
             )

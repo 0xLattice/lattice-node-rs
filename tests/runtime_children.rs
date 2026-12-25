@@ -63,6 +63,7 @@ async fn hosted_actor_syncs_proof_bound_child_and_recovers() {
                 Volume::new(Transaction {
                     body: Header::new(body).unwrap(),
                     signatures: BTreeMap::new(),
+                    byte_string_keys: Default::default(),
                 })
                 .unwrap(),
             )

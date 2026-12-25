@@ -63,6 +63,7 @@ fn child_parent_wake_durability_and_rehosting() {
                 Volume::new(Transaction {
                     body: Header::new(body).unwrap(),
                     signatures: BTreeMap::new(),
+                    byte_string_keys: Default::default(),
                 })
                 .unwrap(),
             )

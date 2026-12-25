@@ -64,6 +64,7 @@ fn detached_child_preflight_retries_parent_revision_and_fences_child_epoch() {
                 Volume::new(Transaction {
                     body: Header::new(body).unwrap(),
                     signatures: BTreeMap::new(),
+                    byte_string_keys: Default::default(),
                 })
                 .unwrap(),
             )

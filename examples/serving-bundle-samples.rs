@@ -160,6 +160,7 @@ fn main() {
         let tx = Volume::new(Transaction {
             body: Header::new(body).unwrap(),
             signatures: BTreeMap::new(),
+            byte_string_keys: Default::default(),
         })
         .unwrap();
         let tx_cid = tx.0.raw_cid.clone();

@@ -67,6 +67,7 @@ async fn scenario(forged: bool) {
                 Volume::new(Transaction {
                     body: Header::new(body).unwrap(),
                     signatures: BTreeMap::new(),
+                    byte_string_keys: Default::default(),
                 })
                 .unwrap(),
             )

@@ -1015,6 +1015,7 @@ dependencies = [
  "ed25519-dalek",
  "form_urlencoded",
  "fs2",
+ "futures-util",
  "hex",
  "ivy",
  "ivy-core",

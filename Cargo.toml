@@ -16,6 +16,7 @@ ivy-core = {path = "../ivy-rs/crates/ivy-core"}
 ivy-tally = {path = "../ivy-rs/crates/ivy-tally"}
 tokio = {version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-util"]}
 axum = "0.8"
+futures-util = {version = "0.3", default-features = false}
 ed25519-dalek = {version = "2", features = ["rand_core"]}
 rand_core = {version = "0.6", features = ["getrandom"]}
 hex = "0.4"

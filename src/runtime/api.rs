@@ -27,10 +27,19 @@ pub trait RpcBackend: Send + Sync + 'static {
     fn request(&self, route: String, body: Value) -> RpcFuture;
     /// Independent published read; never falls back to the runtime request queue.
     fn health(&self, _route: String) -> RpcFuture {
-        Box::pin(async { Ok((503, json!({"error":"health snapshot unavailable"}))) })
+        Box::pin(async {
+            Ok((
+                503,
+                json!({"error":{"message":"health snapshot unavailable"}}),
+            ))
+        })
     }
     /// Independent Prometheus snapshot; operator listener only.
     fn metrics(&self) -> Option<String> {
+        None
+    }
+    /// The template digest now and at each change; operator listener only.
+    fn mining_events(&self) -> Option<futures_util::stream::BoxStream<'static, String>> {
         None
     }
     fn remote_volume(&self, _cid: String) -> VolumeFuture {
@@ -128,7 +137,7 @@ pub fn router(backend: Arc<dyn RpcBackend>, cookie: Arc<Cookie>) -> Router {
     })
 }
 fn error(status: StatusCode, message: &str) -> Response {
-    (status, axum::Json(json!({"error":message}))).into_response()
+    (status, axum::Json(json!({"error":{"message":message}}))).into_response()
 }
 async fn dispatch(State(state): State<ApiState>, request: Request) -> Response {
     let origin = request.headers().get("origin").cloned();
@@ -193,6 +202,17 @@ async fn authorized(state: &ApiState, request: Request) -> Response {
             StatusCode::UNAUTHORIZED,
             "operator RPC requires the node's cookie",
         );
+    }
+    if path == "/mining/events"
+        && method == Method::GET
+        && let Some(digests) = state.backend.mining_events()
+    {
+        use axum::response::sse::{Event, KeepAlive, Sse};
+        use futures_util::StreamExt;
+        let events = digests.map(|d| Ok::<_, std::convert::Infallible>(Event::default().data(d)));
+        return Sse::new(events)
+            .keep_alive(KeepAlive::new().text("keepalive"))
+            .into_response();
     }
     serve(&state.backend, &state.slots, request).await
 }

@@ -120,8 +120,11 @@ impl Host {
                 return Ok(());
             }
         };
-        if self.replies.len() >= 128 || !self.mining.state().template_request_available() {
-            let _ = reply.send((503, json!({"error":{"message":"busy"}})));
+        let refusal = (self.replies.len() >= 128)
+            .then_some(crate::core::work::TemplateError::Busy)
+            .or_else(|| self.template_refusal());
+        if let Some(refusal) = refusal {
+            let _ = reply.send(super::error(refusal));
             return Ok(());
         }
         let id = self.id()?;
@@ -135,7 +138,13 @@ impl Host {
         path: Vec<String>,
         block: Block,
     ) -> anyhow::Result<()> {
-        let result = self.store_child_candidate(path, block);
+        let result = if self.levels.get(&path).is_none() {
+            Err(anyhow::anyhow!("noChildCandidate"))
+        } else if self.unmined_children().contains(&path) {
+            Err(anyhow::anyhow!("executing"))
+        } else {
+            self.store_child_candidate(path, block)
+        };
         if let Some(response) = author_response(Some(result))? {
             self.reply(id, response);
         }

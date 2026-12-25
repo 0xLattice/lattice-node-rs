@@ -21,14 +21,25 @@ fn actual_swift_pool_selection_replacement_eviction_traces() {
         let mut submitted = Vec::new();
         for (i, op) in input["operations"].as_array().unwrap().iter().enumerate() {
             count += 1;
-            let balances: BTreeMap<String, u64> =
-                serde_json::from_value(op.get("balances").cloned().unwrap_or(json!({}))).unwrap();
+            let balances: BTreeMap<String, u64> = serde_json::from_value(
+                op.get("balances")
+                    .filter(|b| !b.is_null())
+                    .cloned()
+                    .unwrap_or(json!({})),
+            )
+            .unwrap();
             let result = match op["op"].as_str().unwrap() {
                 "submit" => {
                     let body: TransactionBody = serde_json::from_value(op["body"].clone()).unwrap();
                     let tx = Transaction::new(BTreeMap::new(), Header::new(body).unwrap());
                     submitted.push(content_id(&tx).unwrap());
-                    pool.submit(&tx, &spec, op["at"].as_i64().unwrap_or(0), &balances)
+                    let read = op.get("balances").is_some_and(|b| !b.is_null());
+                    pool.submit(
+                        &tx,
+                        &spec,
+                        op["at"].as_i64().unwrap_or(0),
+                        read.then_some(&balances),
+                    )
                 }
                 "rebalance" => Ok(pool.rebalance(&balances)),
                 "clear" => Ok(pool.clear()),

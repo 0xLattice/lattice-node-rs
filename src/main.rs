@@ -166,6 +166,9 @@ impl RpcBackend for Backend {
     fn metrics(&self) -> Option<String> {
         Some(self.0.metrics(self.1))
     }
+    fn mining_events(&self) -> Option<futures_util::stream::BoxStream<'static, String>> {
+        Some(self.0.mining_events())
+    }
     fn health(&self, route: String) -> RpcFuture {
         let value = self.0.health(&route);
         Box::pin(async move { Ok(value) })

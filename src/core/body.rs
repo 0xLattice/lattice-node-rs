@@ -118,6 +118,19 @@ pub fn connect_distances(tree: &ChainTree, count: usize) -> BTreeMap<String, u64
     result
 }
 impl BodyPipeline {
+    /// Whether the next two blocks after the executed prefix on the best chain
+    /// have their bodies here, waiting on nothing but their connects. While
+    /// they do the level is syncing and is not mined: work on its tip extends
+    /// a chain it is about to leave. One block arriving leaves it mined.
+    pub fn holds_backlog(&self, tree: &ChainTree) -> bool {
+        let next = best_window(tree, 2);
+        next.len() == 2
+            && next.iter().all(|cid| {
+                !self.parked.contains_key(cid)
+                    && (self.connecting.as_ref() == Some(cid)
+                        || self.arrived.contains(cid) && !self.awaiting_parent.contains_key(cid))
+            })
+    }
     pub fn next_retry(&self, now: i64) -> Option<i64> {
         self.parked
             .values()

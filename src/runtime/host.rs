@@ -101,7 +101,13 @@ fn now() -> i64 {
         .min(i64::MAX as u128) as i64
 }
 fn error(message: impl ToString) -> (u16, Value) {
-    (400, json!({"error":{"message":message.to_string()}}))
+    let message = message.to_string();
+    let status = match message.as_str() {
+        "busy" | "executing" => 503,
+        "full" => 429,
+        _ => 400,
+    };
+    (status, json!({"error":{"message":message}}))
 }
 enum Fetch {
     Worker(
@@ -151,15 +157,19 @@ struct Host {
     storage: Arc<NodeStorage>,
     network: Network,
     genesis: String,
+    /// When this node started, in unix seconds.
+    started_at: f64,
+    /// The published template digest and what it was computed from.
+    digest: (String, String),
     ledger: super::serving::ServingLedger,
     last_ledger_save: std::time::Instant,
     fetches: BTreeMap<u64, Fetch>,
     served: BTreeMap<u64, (PeerId, u64)>,
     replies: BTreeMap<u64, oneshot::Sender<(u16, Value)>>,
     child_build_replies: BTreeMap<u64, Vec<String>>,
-    template_content: BTreeMap<String, Arc<crate::storage::ConnectionContent>>,
-    submitted_template_content: BTreeMap<u64, Arc<crate::storage::ConnectionContent>>,
-    queued_template_content: BTreeMap<String, Arc<crate::storage::ConnectionContent>>,
+    template_content: BTreeMap<String, Arc<crate::storage::ContentLease>>,
+    submitted_template_content: BTreeMap<u64, Arc<crate::storage::ContentLease>>,
+    queued_template_content: BTreeMap<String, Arc<crate::storage::ContentLease>>,
     next: u64,
     queue: VecDeque<Work>,
     mined_replies: Vec<MinedReply>,
@@ -290,6 +300,14 @@ async fn start_inner(
     )?);
     storage.reconcile_cached_volumes()?;
     storage.cache_volumes("bootstrap", &config.bootstrap_volumes)?;
+    // Every chain starts from the empty state, which a genesis only names.
+    storage.cache_volumes(
+        "empty-state",
+        &lattice_cashew::volume::serialize_recursive(
+            &Volume::new(lattice_primitives::LatticeState::empty()?)?,
+            &(),
+        )?,
+    )?;
     let header = Volume(Header::from_cid(&config.genesis_cid)?);
     let genesis = lattice_validation::validate_root_genesis(&header, storage.as_ref(), now())?;
     let mut chain = RootChainCore::open(
@@ -381,6 +399,8 @@ async fn start_inner(
         storage,
         network,
         genesis: config.genesis_cid,
+        started_at: now() as f64 / 1000.,
+        digest: Default::default(),
         ledger,
         last_ledger_save: std::time::Instant::now(),
         fetches: BTreeMap::new(),
@@ -430,11 +450,6 @@ impl Host {
         Ok(id)
     }
     fn enqueue(&mut self, effects: Vec<MiningEffect>) {
-        // Tip moves reissue preflights. Keep no old-epoch backlog while workers
-        // finish; live jobs remain fenced at their authenticated completion.
-        let epoch = self.mining.state().tip_epoch();
-        preflight::retain_epoch(&mut self.queue, epoch);
-
         self.queue.extend(
             effects
                 .into_iter()
@@ -560,13 +575,12 @@ impl Host {
                     preflight::Completion::Connection(done)=>self.complete_connection(done)?,
                     preflight::Completion::ChildConnection(done)=>self.complete_child_connection(*done)?,
                     preflight::Completion::Root(done)=>{
-                        let effects=self.mining.complete_root_preflight(done,now())?;
+                        let effects=self.mining.complete_preflight(done,now())?;
                         self.enqueue(effects);
                     },
                     preflight::Completion::Child(path,done)=>{
                         if self.child_mining.contains_key(&path) {
-                            let parent=self.child_parent(&path)?;
-                            let effects=self.child_mining.get_mut(&path).unwrap().core.complete_child_preflight(done,&parent,now())?;
+                            let effects=self.child_mining.get_mut(&path).unwrap().core.complete_preflight(done,now())?;
                             self.enqueue_child_mining(&path,effects);
                         }
                     }
@@ -812,7 +826,7 @@ impl Host {
                         if self
                             .child_mining
                             .get(&path)
-                            .is_none_or(|m| m.core.state().tip_epoch() != job.tip_epoch)
+                            .is_none_or(|m| !m.core.state().preflight_wanted(job))
                         {
                             continue;
                         }
@@ -942,7 +956,7 @@ impl Host {
                 }
                 Work::Mining(effect) => match *effect {
                     MiningEffect::Preflight(job) => {
-                        if job.tip_epoch != self.mining.state().tip_epoch() {
+                        if !self.mining.state().preflight_wanted(&job) {
                             continue;
                         }
                         deferred_preflights
@@ -959,7 +973,7 @@ impl Host {
                         if let Some(path) = self.child_build_replies.remove(&id) {
                             self.complete_child_build(id, path, t.block)?;
                         } else {
-                            self.reply(id,(200,json!({"workID":t.work_id,"block":t.block,"searchTarget":t.search_target,"targets":t.targets,"chainPath":["Nexus"],"expiresInMilliseconds":t.expires_at.saturating_sub(now()).max(0),"templateDigest":t.digest,"chains":t.chains.iter().map(|c|json!({"chainPath":c.chain_path,"target":c.target,"height":c.height.to_string(),"rewardRecipient":c.reward_recipient})).collect::<Vec<_>>()})));
+                            self.reply(id,(200,json!({"workID":t.work_id,"block":t.block,"searchTarget":t.search_target,"targets":t.targets,"chainPath":["Nexus"],"expiresInMilliseconds":30000,"templateDigest":t.digest,"chains":t.chains.iter().map(|c|json!({"chainPath":c.chain_path,"target":c.target,"height":c.height.to_string(),"rewardRecipient":c.reward_recipient})).collect::<Vec<_>>()})));
                         }
                     }
                     MiningEffect::TemplateRefused(id, error)
@@ -1078,20 +1092,11 @@ impl Host {
             }
             self.reply(id,(200,json!({"accepted":accepted,"disposition":disposition,"tipCID":self.chain.tree().executed_prefix(),"durableChildProofs":durable_children})));
         }
-        // A later effect in this same drain can move the tip after a full
-        // worker pool deferred an earlier preflight. Prune that local backlog
-        // too; enqueue's pruning can only see self.queue.
-        preflight::retain_epoch(&mut deferred_preflights, self.mining.state().tip_epoch());
-        deferred_preflights.retain(|work| match work {
-            Work::ChildMining(path, effect) => match effect.as_ref() {
-                MiningEffect::Preflight(job) => self
-                    .child_mining
-                    .get(path)
-                    .is_some_and(|m| m.core.state().tip_epoch() == job.tip_epoch),
-                _ => true,
-            },
-            _ => true,
-        });
+        // Dequeue checks again whether each still has anything to decide: a
+        // later effect of this drain can have moved the tip.
+        deferred_preflights
+            .make_contiguous()
+            .sort_by_key(|work| !preflight::awaited(work));
         // Execute current reducer/connection work before scheduling mining CPU
         // jobs, as Swift nextJob prefers its execution queue. Preparation is
         // delayed too, so stale work consumes neither a worker nor a WAL lease.
@@ -1271,24 +1276,19 @@ impl Host {
             return Ok(());
         }
         if route == "/status" {
+            let digest = self.template_digest();
             let tip = self.mining.state().tip_cid();
-            let txs = self
-                .mining
-                .state()
-                .mempool()
-                .items()
-                .into_iter()
-                .map(|i| i.transaction)
-                .collect::<Vec<_>>();
-            let _=reply.send((200,json!({"phase":"active","chainPath":["Nexus"],"nexusGenesisCID":self.genesis,"tipCID":tip,"height":self.chain.tree().height(tip).unwrap_or(0).to_string(),"revision":self.chain.tree().current_revision().to_string(),"mempoolCount":self.mining.state().mempool().count(),"mempoolBytes":self.mining.state().mempool().byte_count(),"templateDigest":super::merged_template::merged_template_digest(tip,&txs,&self.child_templates(tip)?),"bestHeaderHeight":self.chain.tree().height(self.chain.tree().canonical_tip()).unwrap_or(0).to_string()})));
+            let _=reply.send((200,json!({"phase":"active","chainPath":["Nexus"],"nexusGenesisCID":self.genesis,"tipCID":tip,"height":self.chain.tree().height(tip).unwrap_or(0).to_string(),"revision":self.chain.tree().current_revision().to_string(),"mempoolCount":self.mining.state().mempool().count(),"mempoolBytes":self.mining.state().mempool().byte_count(),"templateDigest":digest,"version":env!("CARGO_PKG_VERSION"),"startedAt":self.started_at,"bestHeaderHeight":self.chain.tree().height(self.chain.tree().canonical_tip()).unwrap_or(0).to_string()})));
             return Ok(());
         }
         if self.replies.len() >= 128 {
             let _ = reply.send((503, json!({"error":{"message":"busy"}})));
             return Ok(());
         }
-        if route == "/mining/templates" && !self.mining.state().template_request_available() {
-            let _ = reply.send((503, json!({"error":{"message":"busy"}})));
+        if route == "/mining/templates"
+            && let Some(refusal) = self.template_refusal()
+        {
+            let _ = reply.send(error(refusal));
             return Ok(());
         }
         let id = self.id()?;
@@ -1299,12 +1299,13 @@ impl Host {
                 .get("workID")
                 .and_then(Value::as_str)
                 .zip(body.get("nonce").and_then(Value::as_u64))
+                .filter(|(id, _)| !id.is_empty() && id.len() <= 1024)
                 .map(|(work_id, nonce)| MiningEvent::SubmitWork {
                     reply_id: id,
                     work_id: work_id.into(),
                     nonce,
                 })
-                .ok_or("invalid work request".into()),
+                .ok_or("invalidWorkID".into()),
             "/transactions" => body
                 .get("transaction")
                 .cloned()
@@ -1338,8 +1339,8 @@ impl Host {
 fn error_fn(cause: impl ToString) -> (u16, Value) {
     error(cause.to_string())
 }
+/// A miner's plan: each entry names a distinct chain of this node's tree.
 fn parse_template(body: &Value, hosted: &[Vec<String>]) -> Result<TemplateRequest, String> {
-    let mut request = TemplateRequest::default();
     if !body.is_object() {
         return Err("invalid template request".into());
     }
@@ -1349,56 +1350,122 @@ fn parse_template(body: &Value, hosted: &[Vec<String>]) -> Result<TemplateReques
     if body.get("mode").is_some() {
         return Err("mining template modes do not exist".into());
     }
-    let empty = Vec::new();
-    let recipients = match body.get("recipients").filter(|v| !v.is_null()) {
-        Some(value) => value.as_array().ok_or("invalid recipients")?,
-        None => &empty,
+    let entries = |field: &str, refusal: &str| match body.get(field) {
+        None | Some(Value::Null) => Ok(vec![]),
+        Some(value) => value.as_array().cloned().ok_or(refusal.to_owned()),
     };
-    for recipient in recipients {
-        let path: Vec<String> = serde_json::from_value(
-            recipient
-                .get("chainPath")
-                .cloned()
-                .ok_or("missing chain path")?,
-        )
-        .map_err(|e| e.to_string())?;
-        if path != ["Nexus"] && !hosted.contains(&path) {
-            return Err("host does not serve requested chain".into());
-        }
-        let address = recipient
-            .get("address")
-            .and_then(Value::as_str)
-            .ok_or("missing address")?;
-        let duplicate = if path == ["Nexus"] {
-            request.reward_recipient.replace(address.into()).is_some()
-        } else {
-            request
-                .child_recipients
-                .insert(path, address.into())
-                .is_some()
-        };
-        if duplicate {
-            return Err("duplicate recipient".into());
+    let chain = |value: Option<&Value>| {
+        let path: Vec<String> = serde_json::from_value(value?.clone()).ok()?;
+        let (root, below) = path.split_first()?;
+        (root == "Nexus" && below.iter().all(|d| lattice_primitives::child_directory(d)))
+            .then_some(path)
+    };
+    let mut request = TemplateRequest::default();
+    const EXCLUSION: &str = "invalidExclusion";
+    for entry in entries("exclude", EXCLUSION)? {
+        let path = chain(Some(&entry))
+            .filter(|p| p.len() > 1)
+            .ok_or(EXCLUSION)?;
+        if !request.exclude.insert(path) {
+            return Err(EXCLUSION.into());
         }
     }
-    if let Some(minimum) = body.get("minimumWork").filter(|v| !v.is_null()) {
-        for entry in minimum.as_array().ok_or("invalid minimum work")? {
-            let path: Vec<String> = serde_json::from_value(
-                entry
-                    .get("chainPath")
-                    .cloned()
-                    .ok_or("missing chain path")?,
-            )
-            .map_err(|e| e.to_string())?;
-            if path != ["Nexus"] && !hosted.contains(&path) {
-                return Err("host does not serve requested chain".into());
-            }
-            let work = serde_json::from_value(entry.get("work").cloned().ok_or("missing work")?)
-                .map_err(|e| e.to_string())?;
-            if request.minimum_work.insert(path, work).is_some() {
-                return Err("duplicate minimum work".into());
-            }
+    // A block carries its descendants, so a chain is left out with its subtree.
+    if hosted.iter().any(|path| {
+        !request.exclude.contains(path)
+            && (2..path.len()).any(|depth| request.exclude.contains(&path[..depth]))
+    }) {
+        return Err("excludedAncestor".into());
+    }
+    const RECIPIENT: &str = "invalidRecipientPlan";
+    for entry in entries("recipients", RECIPIENT)? {
+        let path = chain(entry.get("chainPath")).ok_or(RECIPIENT)?;
+        let address = entry
+            .get("address")
+            .and_then(Value::as_str)
+            .filter(|a| lattice_primitives::standard_cid(a))
+            .ok_or(RECIPIENT)?
+            .to_owned();
+        let repeated = if path.len() == 1 {
+            request.reward_recipient.replace(address)
+        } else {
+            request.child_recipients.insert(path, address)
+        };
+        if repeated.is_some() {
+            return Err(RECIPIENT.into());
+        }
+    }
+    const WORK: &str = "invalidMinimumWork";
+    let mut seen = BTreeSet::new();
+    for entry in entries("minimumWork", WORK)? {
+        let path = chain(entry.get("chainPath")).ok_or(WORK)?;
+        let work: UInt256 = entry
+            .get("work")
+            .and_then(|w| serde_json::from_value(w.clone()).ok())
+            .filter(|w| super::template::minimum_work_target(*w).is_some())
+            .ok_or(WORK)?;
+        if !seen.insert(path.clone()) {
+            return Err(WORK.into());
+        }
+        // A filter binds only chains the template builds.
+        if path.len() == 1 || hosted.contains(&path) && !request.exclude.contains(&path) {
+            request.minimum_work.insert(path, work);
         }
     }
     Ok(request)
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+    #[test]
+    fn a_miners_plan_names_each_chain_once() {
+        let path = |p: &str| p.split('/').map(str::to_owned).collect::<Vec<_>>();
+        let hosted = [path("Nexus/A"), path("Nexus/A/B"), path("Nexus/C")];
+        let parse = |body: Value| parse_template(&body, &hosted);
+        let to = lattice_cashew::cid_for_bytes(0x71, b"miner");
+        let pay = |p: &str| json!({"chainPath":path(p),"address":to});
+        let floor = |p: &str| json!({"chainPath":path(p),"work":format!("{:064x}",16)});
+
+        let plan = parse(json!({
+            "recipients":[pay("Nexus"),pay("Nexus/Unhosted")],
+            "exclude":[path("Nexus/C")],
+            "minimumWork":[floor("Nexus"),floor("Nexus/C"),floor("Nexus/Unhosted")]
+        }))
+        .unwrap();
+        assert_eq!(plan.reward_recipient, Some(to.clone()));
+        assert!(plan.child_recipients.contains_key(&path("Nexus/Unhosted")));
+        assert!(plan.exclude.contains(&path("Nexus/C")));
+        assert_eq!(
+            plan.minimum_work.keys().collect::<Vec<_>>(),
+            [&path("Nexus")],
+            "a floor binds only what the template builds"
+        );
+        for (body, refusal) in [
+            (json!({"exclude":[["Nexus"]]}), "invalidExclusion"),
+            (
+                json!({"exclude":[path("Nexus/C"),path("Nexus/C")]}),
+                "invalidExclusion",
+            ),
+            (json!({"exclude":[path("Nexus/A")]}), "excludedAncestor"),
+            (
+                json!({"recipients":[pay("Nexus"),pay("Nexus")]}),
+                "invalidRecipientPlan",
+            ),
+            (
+                json!({"recipients":[{"chainPath":["Nexus"],"address":"me"}]}),
+                "invalidRecipientPlan",
+            ),
+            (
+                json!({"minimumWork":[floor("Nexus"),floor("Nexus")]}),
+                "invalidMinimumWork",
+            ),
+            (
+                json!({"minimumWork":[{"chainPath":["Nexus"],"work":"0"}]}),
+                "invalidMinimumWork",
+            ),
+        ] {
+            assert_eq!(parse(body).unwrap_err(), refusal);
+        }
+    }
 }

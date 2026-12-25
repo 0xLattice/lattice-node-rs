@@ -91,6 +91,9 @@ impl RootChainCore {
             .into_iter()
             .collect()
     }
+    pub fn holds_backlog(&self) -> bool {
+        self.bodies.holds_backlog(&self.tree)
+    }
     pub fn tree(&self) -> &ChainTree {
         &self.tree
     }

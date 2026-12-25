@@ -41,7 +41,6 @@ fn actual_swift_root_template_corpus() {
         let job = TemplateJob {
             id: 1,
             tip_cid: row["tipCID"].as_str().unwrap().into(),
-            tip_epoch: 0,
             pool_version: 0,
             transactions,
             request: TemplateRequest {

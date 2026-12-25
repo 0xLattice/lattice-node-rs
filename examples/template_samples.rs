@@ -148,7 +148,6 @@ fn main() {
         let job = TemplateJob {
             id: 1,
             tip_cid: tip.clone(),
-            tip_epoch: 0,
             pool_version: 0,
             transactions: transactions.clone(),
             request: TemplateRequest {
@@ -197,7 +196,6 @@ fn main() {
         let job = TemplateJob {
             id: 1,
             tip_cid: tip.clone(),
-            tip_epoch: 0,
             pool_version: 0,
             transactions: vec![transaction],
             request: TemplateRequest::default(),

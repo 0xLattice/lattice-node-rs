@@ -361,6 +361,19 @@ impl Host {
 }
 
 impl Host {
+    /// Hosted levels that, or whose parent, execute a backlog first: a child
+    /// is carried only under its parent's block.
+    pub(super) fn unmined_children(&self) -> BTreeSet<Vec<String>> {
+        let mut unmined = BTreeSet::new();
+        for path in self.levels.ordered() {
+            if unmined.contains(&path[..path.len() - 1])
+                || self.levels.get(&path).unwrap().holds_backlog()
+            {
+                unmined.insert(path);
+            }
+        }
+        unmined
+    }
     pub(super) fn child_templates(
         &self,
         root_tip: &str,
@@ -370,6 +383,7 @@ impl Host {
         let mut entering =
             BTreeMap::from([(vec!["Nexus".to_owned()], self.block(root_tip)?.post_state)]);
         let mut contexts = BTreeMap::new();
+        let unmined = self.unmined_children();
         for path in self.levels.ordered() {
             let tree = self.levels.get(&path).unwrap().tree();
             let original = tree.heaviest_executed_tip(&BTreeSet::new());
@@ -414,15 +428,7 @@ impl Host {
                     transactions: self
                         .child_mining
                         .get(&path)
-                        .map(|m| {
-                            m.core
-                                .state()
-                                .mempool()
-                                .items()
-                                .into_iter()
-                                .map(|i| i.transaction)
-                                .collect()
-                        })
+                        .map(|m| m.core.state().next_block())
                         .unwrap_or_default(),
                     genesis_spec: if tree.genesis_roots().is_empty() {
                         settings.and_then(|s| s.spec.clone())
@@ -435,6 +441,7 @@ impl Host {
                         .unwrap_or_default(),
                     genesis_target: UInt256([255; 32]),
                     below_act_on_tip: selected.is_some_and(|s| s.below_act_on_tip),
+                    mined: !unmined.contains(&path),
                 },
             );
         }

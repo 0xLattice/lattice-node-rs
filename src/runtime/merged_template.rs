@@ -22,6 +22,8 @@ pub struct ChildTemplateContext {
     pub genesis_transactions: Vec<Transaction>,
     pub genesis_target: UInt256,
     pub below_act_on_tip: bool,
+    /// False while it, or a level above it, executes a backlog.
+    pub mined: bool,
 }
 
 pub struct LevelTemplateInput<'a> {
@@ -332,6 +334,9 @@ impl<S: ContentSource> LocalAssembly<'_, S> {
             .collect();
         let mut children = BTreeMap::new();
         for path in paths {
+            if !self.contexts[&path].mined || self.request.exclude.contains(&path) {
+                continue;
+            }
             // One unavailable/invalid hosted candidate must not suppress root work.
             if let Ok(Some(block)) = self.child(&path, entering, timestamp) {
                 children.insert(path.last().expect("direct child").clone(), block);
@@ -460,8 +465,7 @@ impl<S: ContentSource> LocalAssembly<'_, S> {
 
 /// Assemble a root and its locally hosted descendants from a coherent host
 /// snapshot. `previous` child headers must already be selected for anchor
-/// continuity against each parent's entering state. The host must reject this
-/// result if ANY referenced tip, pool, configuration, or hosted level changes.
+/// continuity against each parent's entering state.
 /// Mined blocks still require real child proofs and private admission validation.
 pub fn build_merged_template(
     job: &crate::core::mining::TemplateJob,
@@ -566,41 +570,57 @@ pub fn build_merged_template(
             block,
             search_target: targets[0],
             targets,
-            digest: merged_template_digest(&job.tip_cid, &job.transactions, contexts),
+            digest: merged_template_digest(
+                &job.tip_cid,
+                &job.transactions,
+                contexts
+                    .iter()
+                    .filter(|(_, c)| c.mined)
+                    .map(|(path, c)| DigestLevel {
+                        path,
+                        tip: c.tip_cid.as_deref().unwrap_or(""),
+                        weighed: !c.best_header_tip.is_empty(),
+                        transactions: &c.transactions,
+                    })
+                    .collect(),
+            ),
             chains,
         },
         refused: assembly.refused,
     })
 }
 
-/// Snapshot digest shared by status and completed work. Includes every hosted
-/// level, including waiting or omitted candidates, in Swift parent-before-child
-/// order (depth, then slash-joined path).
+/// What a mined hosted level gives the digest.
+pub struct DigestLevel<'a> {
+    pub path: &'a [String],
+    pub tip: &'a str,
+    pub weighed: bool,
+    pub transactions: &'a [Transaction],
+}
+/// The digest status, the event stream and issued work share: each level's
+/// tip and next block, and whether any block of it is weighed. In Swift's
+/// order, parents first (depth, then slash-joined path).
 pub fn merged_template_digest(
     tip: &str,
     transactions: &[Transaction],
-    contexts: &BTreeMap<Vec<String>, ChildTemplateContext>,
+    mut levels: Vec<DigestLevel<'_>>,
 ) -> String {
     use super::template::template_digest;
     use sha2::{Digest, Sha256};
     let own = template_digest(tip, transactions);
-    if contexts.is_empty() {
+    if levels.is_empty() {
         return own;
     }
+    levels.sort_by_key(|level| (level.path.len(), level.path.join("/")));
     let mut lines = vec![own];
-    let mut levels: Vec<_> = contexts.iter().collect();
-    levels.sort_by(|(a, _), (b, _)| {
-        a.len()
-            .cmp(&b.len())
-            .then_with(|| a.join("/").cmp(&b.join("/")))
-    });
-    for (_, context) in levels {
-        let tip = context.tip_cid.as_deref().unwrap_or("");
-        lines.push(format!(
-            "{tip}/{}/{}",
-            context.best_header_tip,
-            template_digest(tip, &context.transactions)
-        ));
-    }
+    lines.extend(levels.iter().map(|level| {
+        format!(
+            "{}:{}/{}/{}",
+            level.path.join("/"),
+            level.tip,
+            if level.weighed { "weighed" } else { "" },
+            template_digest(level.tip, level.transactions)
+        )
+    }));
     hex::encode(Sha256::digest(lines.join("\n").as_bytes()))
 }

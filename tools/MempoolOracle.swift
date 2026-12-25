@@ -1,5 +1,6 @@
 import Foundation
 import Lattice
+@testable import LatticeNodeCore
 import cashew
 struct Limits: Codable {let count:Int;let bytes:Int;let signatures:Int;let floor:UInt64}
 struct Operation: Codable {let op:String;let body:TransactionBody?;let balances:[String:UInt64]?;let at:Int64?;let remove:[Int]?}
@@ -16,7 +17,7 @@ struct Output: Codable {let scenario:Scenario;let observations:[Observation]}
   for op in input.operations {
    var result="ok";var mutation=MempoolMutation()
    do { switch op.op {
-    case "submit":let tx=Transaction(signatures:[:],body:try HeaderImpl(node:op.body!));submitted.append(try Mempool.cid(of:tx));mutation=try pool.submit(tx,spec:input.spec,addedAt:op.at ?? 0,balances:op.balances ?? [:])
+    case "submit":let tx=Transaction(signatures:[:],body:try HeaderImpl(node:op.body!));submitted.append(try Mempool.cid(of:tx));mutation=try pool.submit(tx,spec:input.spec,addedAt:op.at ?? 0,balances:op.balances)
     case "rebalance":mutation=pool.rebalance(op.balances ?? [:])
     case "remove":mutation=pool.remove((op.remove ?? []).compactMap { $0 < submitted.count ? submitted[$0] : nil })
     case "clear":mutation=pool.clear()

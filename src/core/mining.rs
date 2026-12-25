@@ -1,4 +1,4 @@
-//! Per-level mining reducer. Job epochs fence stale work, including A→B→A.
+//! Per-level mining reducer.
 //! A shell must persist the leading PoolChanged delta before releasing effects.
 use super::{mempool::*, sync::PeerId, work::*};
 use lattice_primitives::*;
@@ -23,14 +23,28 @@ pub struct TipMove {
     pub returned: Vec<Transaction>,
     pub left: Vec<String>,
 }
+/// Classify one transaction against the executed tip `tip_cid`.
+///
+/// An admission (`checks_policies`) always runs, on the tip it was issued for,
+/// and is never issued again for a tip move. Its verdict counts only for the
+/// job it waits on (`id`). Read on a tip that has since moved, it is applied as
+/// if it came before the move: a ready transaction is pooled and answered, and
+/// rechecked on the current tip.
+///
+/// A pooled transaction's recheck is skipped, and its verdict dropped, unless
+/// `tip_cid` is the current tip: every move issues it again. It checks state
+/// alone; policies are judged again by each template, and signatures read
+/// nothing but the transaction.
 #[derive(Debug, Clone)]
 pub struct PreflightJob {
+    pub id: u64,
     pub cid: String,
     pub transaction: Transaction,
     pub tip_cid: String,
-    pub tip_epoch: u64,
     pub pool_version: u64,
     pub checks_policies: bool,
+    /// An RPC waits on it: it runs ahead of other work.
+    pub awaited: bool,
 }
 #[derive(Debug, Clone)]
 pub struct ParentCarrier {
@@ -49,12 +63,13 @@ pub struct TemplateRequest {
     pub minimum_work: BTreeMap<Vec<String>, UInt256>,
     pub parent_carrier: Option<ParentCarrier>,
     pub child_recipients: BTreeMap<Vec<String>, String>,
+    /// Hosted chains this template carries no block for.
+    pub exclude: BTreeSet<Vec<String>>,
 }
 #[derive(Debug, Clone)]
 pub struct TemplateJob {
     pub id: u64,
     pub tip_cid: String,
-    pub tip_epoch: u64,
     pub pool_version: u64,
     pub transactions: Vec<Transaction>,
     pub request: TemplateRequest,
@@ -75,7 +90,6 @@ pub enum MiningEvent {
     TipMoved(TipMove),
     TemplateRequested(u64, Box<TemplateRequest>),
     TemplateBuilt(Box<TemplateJob>, Option<Box<TemplateBuild>>),
-    TemplateContextChanged(Box<TemplateJob>),
     PolicyRefused {
         tip_cid: String,
         cids: Vec<String>,
@@ -125,10 +139,8 @@ pub struct MiningConfig {
     pub max_pending_per_peer: usize,
     pub max_pending_returned: usize,
     pub max_pending_submitted: usize,
-    pub max_reissues: usize,
     pub max_waiting_template_requests: usize,
     pub mempool: MempoolLimits,
-    pub template_lifetime: i64,
     pub template_capacity: usize,
 }
 impl Default for MiningConfig {
@@ -138,11 +150,9 @@ impl Default for MiningConfig {
             max_pending_per_peer: 64,
             max_pending_returned: 10000,
             max_pending_submitted: 256,
-            max_reissues: 3,
             max_waiting_template_requests: 64,
             mempool: MempoolLimits::default(),
-            template_lifetime: 30000,
-            template_capacity: 16,
+            template_capacity: 512,
         }
     }
 }
@@ -168,12 +178,11 @@ struct Admission {
     transaction: Transaction,
     origins: Vec<TransactionOrigin>,
     slot: Slot,
-    reissues: usize,
 }
-#[derive(Debug, Clone)]
-struct Waiting {
-    reply_id: u64,
-    reissues: usize,
+impl Admission {
+    fn awaited(&self) -> bool {
+        self.origins.iter().any(TransactionOrigin::answered)
+    }
 }
 #[derive(Debug, Default)]
 struct Turn {
@@ -197,26 +206,28 @@ pub struct MiningState {
     mempool: Mempool,
     templates: WorkTemplateBook,
     tip_cid: String,
-    tip_epoch: u64,
     spec: Option<ChainSpec>,
     config: MiningConfig,
     admissions: BTreeMap<String, Admission>,
-    preflighting: BTreeSet<String>,
+    /// Each pending admission's outstanding job, across tip moves.
+    admitting: BTreeMap<String, u64>,
+    /// Pooled transactions with a recheck outstanding on the current tip.
+    rechecking: BTreeSet<String>,
     journaled: BTreeSet<String>,
-    builds: BTreeMap<u64, (TemplateJob, Vec<Waiting>)>,
+    builds: BTreeMap<u64, (TemplateJob, Vec<u64>)>,
     next_job_id: u64,
 }
 impl MiningState {
     pub fn new(tip_cid: String, spec: Option<ChainSpec>, config: MiningConfig) -> Self {
         Self {
             mempool: Mempool::new(config.mempool.clone()),
-            templates: WorkTemplateBook::new(config.template_lifetime, config.template_capacity),
+            templates: WorkTemplateBook::new(config.template_capacity),
             tip_cid,
-            tip_epoch: 0,
             spec,
             config,
             admissions: BTreeMap::new(),
-            preflighting: BTreeSet::new(),
+            admitting: BTreeMap::new(),
+            rechecking: BTreeSet::new(),
             journaled: BTreeSet::new(),
             builds: BTreeMap::new(),
             next_job_id: 1,
@@ -230,9 +241,6 @@ impl MiningState {
     }
     pub fn tip_cid(&self) -> &str {
         &self.tip_cid
-    }
-    pub fn tip_epoch(&self) -> u64 {
-        self.tip_epoch
     }
     pub fn set_spec(&mut self, spec: Option<ChainSpec>) {
         self.spec = spec
@@ -288,7 +296,7 @@ impl MiningState {
         self.builds.values().map(|(_, r)| r.len()).sum()
     }
     pub fn outstanding_preflights(&self) -> usize {
-        self.preflighting.len()
+        self.admitting.len() + self.rechecking.len()
     }
     fn room(&self, slot: &Slot) -> bool {
         match slot {
@@ -309,23 +317,11 @@ impl MiningState {
                 self.preflighted(job, disposition, &balances, now, &mut turn)
             }
             MiningEvent::TipMoved(movement) => self.tip_moved(movement, &mut turn),
-            MiningEvent::TemplateRequested(id, request) => self.request_template(
-                *request,
-                vec![Waiting {
-                    reply_id: id,
-                    reissues: 0,
-                }],
-                &mut turn,
-            ),
-            MiningEvent::TemplateBuilt(job, build) => {
-                self.built(*job, build.map(|b| *b), now, &mut turn)
+            MiningEvent::TemplateRequested(id, request) => {
+                self.request_template(*request, id, &mut turn)
             }
-            MiningEvent::TemplateContextChanged(job) => {
-                if job.tip_epoch == self.tip_epoch
-                    && let Some((job, waiting)) = self.builds.remove(&job.id)
-                {
-                    self.reissue_template(job, waiting, &mut turn);
-                }
+            MiningEvent::TemplateBuilt(job, build) => {
+                self.built(*job, build.map(|b| *b), &mut turn)
             }
             MiningEvent::PolicyRefused { tip_cid, cids } => {
                 if tip_cid == self.tip_cid {
@@ -337,7 +333,7 @@ impl MiningState {
                 reply_id,
                 work_id,
                 nonce,
-            } => match self.templates.submission(&work_id, nonce, now) {
+            } => match self.templates.submission(&work_id, nonce) {
                 Ok(block) => {
                     if block.has_valid_pow() {
                         self.templates.discard(&work_id)
@@ -356,7 +352,6 @@ impl MiningState {
                     transaction: tx,
                     origins: vec![origin],
                     slot: Slot::Local,
-                    reissues: 0,
                 });
             }
             return;
@@ -378,13 +373,32 @@ impl MiningState {
             return;
         }
         let slot = Slot::of(&origin);
-        if let Some(admission) = self.admissions.get_mut(&cid) {
+        if let Some(admission) = self.admissions.get(&cid) {
+            // A peer's origin is never read: a resend records nothing.
             if matches!(origin, TransactionOrigin::Peer(_)) {
                 return;
             }
+            let upgrades = origin.answered() && !admission.awaited();
+            let reslots = slot != admission.slot
+                && (slot == Slot::Local
+                    || slot == Slot::Submitted && admission.slot != Slot::Local);
+            if reslots && !self.room(&slot) {
+                if let TransactionOrigin::Submitted(id) = origin {
+                    turn.replies
+                        .push(MiningEffect::TransactionRefused(id, MempoolError::Full))
+                }
+                return;
+            }
+            let admission = self.admissions.get_mut(&cid).unwrap();
+            if reslots {
+                admission.slot = slot;
+            }
             admission.origins.push(origin);
-            if slot == Slot::Local {
-                admission.slot = Slot::Local
+            // An RPC waits on it now, so a job run ahead of other work judges
+            // it; the verdict of the job already out no longer counts.
+            if upgrades {
+                self.admitting.remove(&cid);
+                self.preflight(cid, tx, turn);
             }
             return;
         }
@@ -401,29 +415,61 @@ impl MiningState {
                 transaction: tx.clone(),
                 origins: vec![origin],
                 slot,
-                reissues: 0,
             },
         );
-        self.preflight(cid, tx, true, turn);
+        self.preflight(cid, tx, turn);
     }
-    fn preflight(
+    fn job_id(&mut self) -> u64 {
+        let id = self.next_job_id;
+        self.next_job_id = id.checked_add(1).expect("job identifier exhausted");
+        id
+    }
+    /// Issue an admission's preflight, unless one is outstanding.
+    fn preflight(&mut self, cid: String, transaction: Transaction, turn: &mut Turn) {
+        if self.admitting.contains_key(&cid) {
+            return;
+        }
+        let awaited = self.admissions.get(&cid).is_some_and(Admission::awaited);
+        let id = self.issue(cid.clone(), transaction, true, awaited, turn);
+        self.admitting.insert(cid, id);
+    }
+    /// Issue a pooled transaction's recheck on this tip.
+    fn recheck(&mut self, item: MempoolItem, turn: &mut Turn) {
+        if self.rechecking.insert(item.cid.clone()) {
+            self.issue(item.cid, item.transaction, false, false, turn);
+        }
+    }
+    fn issue(
         &mut self,
         cid: String,
         transaction: Transaction,
         checks_policies: bool,
+        awaited: bool,
         turn: &mut Turn,
-    ) {
-        if !self.preflighting.insert(cid.clone()) {
-            return;
-        }
+    ) -> u64 {
+        let id = self.job_id();
         turn.jobs.push(MiningEffect::Preflight(PreflightJob {
+            id,
             cid,
             transaction,
             tip_cid: self.tip_cid.clone(),
-            tip_epoch: self.tip_epoch,
             pool_version: self.mempool.version(),
             checks_policies,
+            awaited,
         }));
+        id
+    }
+    /// Whether a queued preflight still has anything to decide.
+    pub fn preflight_wanted(&self, job: &PreflightJob) -> bool {
+        if job.checks_policies {
+            self.admitting.get(&job.cid) == Some(&job.id)
+        } else {
+            job.tip_cid == self.tip_cid
+        }
+    }
+    fn close(&mut self, cid: &str) -> Option<Admission> {
+        self.admitting.remove(cid);
+        self.admissions.remove(cid)
     }
     fn preflighted(
         &mut self,
@@ -433,17 +479,24 @@ impl MiningState {
         now: i64,
         turn: &mut Turn,
     ) {
-        if job.tip_epoch != self.tip_epoch {
+        if !self.preflight_wanted(&job) {
             return;
         }
-        self.preflighting.remove(&job.cid);
-        if let Some(admission) = self.admissions.get(&job.cid).cloned() {
-            if !job.checks_policies {
-                self.preflight(job.cid, admission.transaction, true, turn);
+        if job.checks_policies {
+            let Some(admission) = self.close(&job.cid) else {
                 return;
-            }
-            self.admissions.remove(&job.cid);
+            };
+            let stale = job.tip_cid != self.tip_cid;
+            let balances = (!stale).then_some(balances);
             self.admit(admission, &job.cid, disposition, balances, now, turn);
+            if stale && let Some(item) = self.mempool.item(&job.cid) {
+                self.recheck(item, turn);
+            }
+            return;
+        }
+        // One that left the pool and arrived again is judged by its
+        // admission's own job.
+        if !self.rechecking.remove(&job.cid) || self.admissions.contains_key(&job.cid) {
             return;
         }
         let mutation = if disposition == MempoolDisposition::Ready {
@@ -458,7 +511,7 @@ impl MiningState {
         admission: Admission,
         cid: &str,
         disposition: MempoolDisposition,
-        balances: &BTreeMap<String, u64>,
+        balances: Option<&BTreeMap<String, u64>>,
         now: i64,
         turn: &mut Turn,
     ) {
@@ -576,7 +629,7 @@ impl MiningState {
         let mutation = self.mempool.remove(cids.iter().cloned());
         self.departed(mutation, turn);
         for cid in cids {
-            if let Some(admission) = self.admissions.remove(cid) {
+            if let Some(admission) = self.close(cid) {
                 for origin in admission.origins {
                     match origin {
                         TransactionOrigin::Local(id) | TransactionOrigin::Submitted(id) => {
@@ -591,51 +644,7 @@ impl MiningState {
     }
     fn tip_moved(&mut self, movement: TipMove, turn: &mut Turn) {
         self.tip_cid = movement.tip_cid;
-        self.tip_epoch = self.tip_epoch.wrapping_add(1);
         self.confirm(&movement.confirmed, turn);
-        let cids: Vec<_> = self.admissions.keys().cloned().collect();
-        for cid in cids {
-            let admission = self.admissions.get_mut(&cid).unwrap();
-            admission.reissues += 1;
-            if admission.reissues <= self.config.max_reissues
-                || !admission.origins.iter().any(TransactionOrigin::answered)
-            {
-                continue;
-            }
-            let old = self.admissions.remove(&cid).unwrap();
-            let mut keep = Vec::new();
-            for origin in old.origins {
-                match origin {
-                    TransactionOrigin::Local(id) | TransactionOrigin::Submitted(id) => {
-                        turn.replies.push(MiningEffect::TransactionRefused(
-                            id,
-                            MempoolError::ContextChanged,
-                        ))
-                    }
-                    o => keep.push(o),
-                }
-            }
-            if let Some(first) = keep.first() {
-                let slot = if keep
-                    .iter()
-                    .any(|o| matches!(o, TransactionOrigin::Restored(_)))
-                {
-                    Slot::Local
-                } else {
-                    Slot::of(first)
-                };
-                if self.room(&slot) {
-                    self.admissions.insert(
-                        cid,
-                        Admission {
-                            origins: keep,
-                            slot,
-                            ..old
-                        },
-                    );
-                }
-            }
-        }
         for tx in movement.returned {
             if !self.room(&Slot::Returned) {
                 continue;
@@ -651,17 +660,17 @@ impl MiningState {
                         transaction: tx,
                         origins: vec![TransactionOrigin::Returned],
                         slot: Slot::Returned,
-                        reissues: 0,
                     },
                 );
             }
         }
-        self.preflighting.clear();
+        self.rechecking.clear();
         for item in self.mempool.items() {
-            self.preflight(item.cid, item.transaction, false, turn)
+            self.recheck(item, turn)
         }
+        // Those with no job yet: returned, or restored before the first tip.
         for (cid, admission) in self.admissions.clone() {
-            self.preflight(cid, admission.transaction, true, turn)
+            self.preflight(cid, admission.transaction, turn)
         }
         if !movement.left.is_empty() {
             turn.jobs.push(MiningEffect::ReturnTransactions {
@@ -669,107 +678,64 @@ impl MiningState {
                 carried: movement.confirmed,
             });
         }
-        let stale = std::mem::take(&mut self.builds);
-        for (_, (job, replies)) in stale {
-            self.reissue_template(job, replies, turn);
-        }
-    }
-    fn reissue_template(&mut self, job: TemplateJob, replies: Vec<Waiting>, turn: &mut Turn) {
-        let mut again = Vec::new();
-        for mut waiting in replies {
-            waiting.reissues += 1;
-            if waiting.reissues > self.config.max_reissues {
-                turn.replies.push(MiningEffect::TemplateRefused(
-                    waiting.reply_id,
-                    TemplateError::ContextChanged,
-                ));
-            } else {
-                again.push(waiting);
-            }
-        }
-        if !again.is_empty() {
-            self.request_template(job.request, again, turn);
-        }
     }
     pub fn template_job_pending(&self, job: &TemplateJob) -> bool {
-        job.tip_epoch == self.tip_epoch && self.builds.contains_key(&job.id)
+        self.builds.contains_key(&job.id)
     }
-    fn request_template(
-        &mut self,
-        request: TemplateRequest,
-        waiting: Vec<Waiting>,
-        turn: &mut Turn,
-    ) {
+    fn request_template(&mut self, request: TemplateRequest, reply_id: u64, turn: &mut Turn) {
+        // A build of this plan on this tip from this pool is already running.
         if let Some((_, replies)) = self.builds.values_mut().find(|(j, _)| {
-            j.tip_epoch == self.tip_epoch
+            j.tip_cid == self.tip_cid
                 && j.pool_version == self.mempool.version()
                 && j.request == request
         }) {
-            replies.extend(waiting);
+            replies.push(reply_id);
             return;
         }
-        if self.waiting_template_requests() + waiting.len()
-            > self.config.max_waiting_template_requests
-        {
-            for entry in waiting {
-                turn.replies.push(MiningEffect::TemplateRefused(
-                    entry.reply_id,
-                    TemplateError::Busy,
-                ))
-            }
+        if !self.template_request_available() {
+            turn.replies
+                .push(MiningEffect::TemplateRefused(reply_id, TemplateError::Busy));
             return;
         }
         let job = TemplateJob {
-            id: self.next_job_id,
+            id: self.job_id(),
             tip_cid: self.tip_cid.clone(),
-            tip_epoch: self.tip_epoch,
             pool_version: self.mempool.version(),
             transactions: self.next_block(),
             request,
         };
-        self.next_job_id = self
-            .next_job_id
-            .checked_add(1)
-            .expect("template job identifier exhausted");
-        self.builds.insert(job.id, (job.clone(), waiting));
+        self.builds.insert(job.id, (job.clone(), vec![reply_id]));
         turn.jobs.push(MiningEffect::BuildTemplate(job));
     }
-    fn built(&mut self, job: TemplateJob, build: Option<TemplateBuild>, now: i64, turn: &mut Turn) {
-        if job.tip_epoch != self.tip_epoch {
-            return;
-        }
+    /// Answered whatever the tip is now: work on the tip it read is valid
+    /// work on that tip, and the digest the move changed sends the miner back.
+    fn built(&mut self, job: TemplateJob, build: Option<TemplateBuild>, turn: &mut Turn) {
         let Some((_, waiting)) = self.builds.remove(&job.id) else {
             return;
         };
         let Some(build) = build else {
-            for entry in waiting {
-                turn.replies.push(MiningEffect::TemplateRefused(
-                    entry.reply_id,
-                    TemplateError::BuildFailed,
-                ))
-            }
+            turn.replies.extend(
+                waiting
+                    .into_iter()
+                    .map(|id| MiningEffect::TemplateRefused(id, TemplateError::BuildFailed)),
+            );
             return;
         };
-        let issued = self.templates.issue(
-            WorkTemplate {
-                work_id: build.work_id,
-                block: build.block,
-                search_target: build.search_target,
-                targets: build.targets,
-                tip_cid: job.tip_cid,
-                pool_version: job.pool_version,
-                expires_at: now
-                    .checked_add(self.templates.lifetime())
-                    .expect("template expiry overflow"),
-                digest: build.digest,
-                chains: build.chains,
-            },
-            now,
+        let issued = self.templates.issue(WorkTemplate {
+            work_id: build.work_id,
+            block: build.block,
+            search_target: build.search_target,
+            targets: build.targets,
+            tip_cid: job.tip_cid,
+            pool_version: job.pool_version,
+            digest: build.digest,
+            chains: build.chains,
+        });
+        turn.replies.extend(
+            waiting
+                .into_iter()
+                .map(|id| MiningEffect::TemplateIssued(id, issued.clone())),
         );
-        for entry in waiting {
-            turn.replies
-                .push(MiningEffect::TemplateIssued(entry.reply_id, issued.clone()))
-        }
     }
 }
 
@@ -784,7 +750,7 @@ impl DurableMiningCore {
     /// admission semantics when an HTTP caller goes away.
     pub(crate) fn cancel_template_requests(&mut self, ids: &BTreeSet<u64>) {
         self.state.builds.retain(|_, (_, waiting)| {
-            waiting.retain(|entry| !ids.contains(&entry.reply_id));
+            waiting.retain(|id| !ids.contains(id));
             !waiting.is_empty()
         });
     }
@@ -815,20 +781,40 @@ impl DurableMiningCore {
     }
 }
 
-/// Produced only by the root executor after graph execution and content checks.
+/// Produced only by the executor after graph execution and content checks.
 /// The result's authenticated balances cannot be replaced by a callback.
 #[derive(Debug)]
-pub struct RootPreflightCompletion {
-    job: PreflightJob,
-    result: lattice_validation::TransactionPreflightResult,
+pub struct PreflightCompletion {
+    pub(super) job: PreflightJob,
+    /// None when the tip it was issued for is no longer executed here.
+    pub(super) result: Option<lattice_validation::TransactionPreflightResult>,
+    pub(super) carries_children: bool,
 }
 /// Immutable, private-input executor with a WAL content lease. Field order
 /// closes the snapshot before releasing the node directory ownership.
-pub struct RootPreflightTask {
-    job: PreflightJob,
-    path: Vec<String>,
-    snapshot: lattice_volume_broker::DiskReadSnapshot,
-    _storage: std::sync::Arc<crate::storage::NodeStorage>,
+pub struct PreflightTask {
+    pub(super) job: PreflightJob,
+    pub(super) path: Vec<String>,
+    pub(super) parent_state: Option<LatticeStateHeader>,
+    /// The tip's post-state; None when it is not executed here.
+    pub(super) entering: Option<String>,
+    pub(super) snapshot: lattice_volume_broker::DiskReadSnapshot,
+    pub(super) _storage: std::sync::Arc<crate::storage::NodeStorage>,
+}
+/// Whether a block entering state `entering` can carry every child commitment
+/// (`C@P`) the transaction makes: a directory, a standard CID, and exactly
+/// that state. Read from the transaction alone.
+fn carries_child_commitments(transaction: &Transaction, entering: &str) -> bool {
+    transaction.body.node.as_ref().is_none_or(|body| {
+        body.actions
+            .iter()
+            .filter_map(Action::child_commitment)
+            .all(|(directory, value)| {
+                value.split_once('@').is_some_and(|(child, parent)| {
+                    directory_atom(directory) && standard_cid(child) && parent == entering
+                })
+            })
+    })
 }
 pub(crate) struct SnapshotSource<'a>(pub(crate) &'a lattice_volume_broker::DiskReadSnapshot);
 impl lattice_cashew::ContentSource for SnapshotSource<'_> {
@@ -840,89 +826,106 @@ impl lattice_cashew::ContentSource for SnapshotSource<'_> {
             .ok_or_else(|| lattice_cashew::Error::MissingContent(cid.into()))
     }
 }
-impl RootPreflightTask {
-    pub fn run(self, now: i64) -> Result<RootPreflightCompletion, crate::storage::StoreError> {
+impl PreflightTask {
+    pub fn run(self, now: i64) -> Result<PreflightCompletion, crate::storage::StoreError> {
+        let Some(entering) = self.entering else {
+            return Ok(PreflightCompletion {
+                job: self.job,
+                result: None,
+                carries_children: false,
+            });
+        };
         let tip = lattice_cashew::Volume(lattice_cashew::Header::from_cid(&self.job.tip_cid)?);
         let result = lattice_validation::TransactionPreflight {
             transaction: &self.job.transaction,
             tip: &tip,
             chain_path: &self.path,
-            parent_state: None,
+            parent_state: self.parent_state.as_ref(),
             now_milliseconds: now,
             checks_policies: self.job.checks_policies,
+            checks_signatures: self.job.checks_policies,
         }
         .classify(&SnapshotSource(&self.snapshot))?;
-        Ok(RootPreflightCompletion {
+        Ok(PreflightCompletion {
+            carries_children: carries_child_commitments(&self.job.transaction, &entering),
             job: self.job,
-            result,
+            result: Some(result),
         })
     }
 }
 impl DurableMiningCore {
-    /// `None` means stale work; the tip move issues replacement jobs. Missing
-    /// content is classified Unavailable by the composed validator.
+    /// `None` when the job has nothing left to decide.
     pub fn execute_root_preflight(
         &self,
         job: &PreflightJob,
         tree: &lattice_block_tree::ChainTree,
         now: i64,
-    ) -> Result<Option<RootPreflightCompletion>, crate::storage::StoreError> {
+    ) -> Result<Option<PreflightCompletion>, crate::storage::StoreError> {
         self.prepare_root_preflight(job, tree)?
             .map(|task| task.run(now))
             .transpose()
     }
-    /// Captures graph authority on the actor. Only this constructor can prepare
-    /// a task; the worker cannot supply a different tip or admission result.
+    /// Captures graph authority on the actor: the worker cannot supply a
+    /// different tip or admission result.
     pub fn prepare_root_preflight(
         &self,
         job: &PreflightJob,
         tree: &lattice_block_tree::ChainTree,
-    ) -> Result<Option<RootPreflightTask>, crate::storage::StoreError> {
-        let Some(context) = tree.context().filter(|c| c.path().len() == 1) else {
+    ) -> Result<Option<PreflightTask>, crate::storage::StoreError> {
+        self.prepare_preflight(job, tree, None)
+    }
+    pub(super) fn prepare_preflight(
+        &self,
+        job: &PreflightJob,
+        tree: &lattice_block_tree::ChainTree,
+        parent_state: Option<LatticeStateHeader>,
+    ) -> Result<Option<PreflightTask>, crate::storage::StoreError> {
+        let Some(context) = tree.context() else {
             return Ok(None);
         };
-        if job.tip_epoch != self.state.tip_epoch
-            || job.tip_cid != self.state.tip_cid
-            || tree.executed_prefix() != Some(job.tip_cid.as_str())
-            || content_id(&job.transaction)? != job.cid
-        {
+        if !self.state.preflight_wanted(job) || content_id(&job.transaction)? != job.cid {
             return Ok(None);
         }
-        Ok(Some(RootPreflightTask {
+        Ok(Some(PreflightTask {
             job: job.clone(),
             path: context.path().to_vec(),
+            parent_state,
+            entering: tree
+                .has_executed_ancestry(&job.tip_cid)
+                .then(|| {
+                    tree.header_snapshot(&job.tip_cid)
+                        .map(|s| s.post_state_cid.clone())
+                })
+                .flatten(),
             snapshot: self.storage.preflight_snapshot()?,
             _storage: self.storage.clone(),
         }))
     }
-    pub fn complete_root_preflight(
+    pub fn complete_preflight(
         &mut self,
-        completion: RootPreflightCompletion,
+        completion: PreflightCompletion,
         now: i64,
     ) -> Result<Vec<MiningEffect>, crate::storage::StoreError> {
-        let RootPreflightCompletion { job, result } = completion;
-        if job.tip_epoch != self.state.tip_epoch
-            || job.tip_cid != self.state.tip_cid
-            || result.transaction_cid() != job.cid
-            || result.tip_cid() != job.tip_cid
-            || result.checks_policies() != job.checks_policies
-            || result.parent_state_cid().is_some()
-            || result.chain_path() != ["Nexus"]
-        {
-            return Ok(Vec::new());
-        }
-        let disposition = match result.disposition() {
-            lattice_validation::PreflightDisposition::Ready => MempoolDisposition::Ready,
-            lattice_validation::PreflightDisposition::Future => MempoolDisposition::Future,
-            lattice_validation::PreflightDisposition::Invalid => MempoolDisposition::Invalid,
-            lattice_validation::PreflightDisposition::Unavailable => {
-                MempoolDisposition::Unavailable
-            }
+        use lattice_validation::PreflightDisposition as Verdict;
+        let PreflightCompletion {
+            job,
+            result,
+            carries_children,
+        } = completion;
+        let (disposition, balances) = match &result {
+            None => (MempoolDisposition::Unavailable, BTreeMap::new()),
+            Some(result) => (
+                match result.disposition() {
+                    Verdict::Ready if !carries_children => MempoolDisposition::Invalid,
+                    Verdict::Ready => MempoolDisposition::Ready,
+                    Verdict::Future => MempoolDisposition::Future,
+                    Verdict::Invalid => MempoolDisposition::Invalid,
+                    Verdict::Unavailable => MempoolDisposition::Unavailable,
+                },
+                result.debit_balances().clone(),
+            ),
         };
-        self.step(
-            MiningEvent::Preflighted(job, disposition, result.debit_balances().clone()),
-            now,
-        )
+        self.step(MiningEvent::Preflighted(job, disposition, balances), now)
     }
 }
 
@@ -982,4 +985,3 @@ impl DurableMiningCore {
 
 #[path = "mining_child.rs"]
 mod child;
-pub use child::{ChildPreflightCompletion, ChildPreflightTask};

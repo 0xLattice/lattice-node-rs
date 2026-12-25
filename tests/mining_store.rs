@@ -231,48 +231,29 @@ fn root_executor_uses_authenticated_preflight_and_rejects_aba_completion() {
             left: vec![],
         })
     };
+    // The chain moves while the verdict is being reached. It still answers the
+    // submitter, once, and the pooled transaction is checked on the new tip.
     core.step(movement("other".into()), 2100).unwrap();
-    let jobs = core
-        .step(movement(verified.block_cid().into()), 2200)
-        .unwrap();
-    // The prepared task owns its old immutable basis while the actor moves
-    // A -> B -> A. Running later cannot regain current admission authority.
-    let stale = std::thread::spawn(move || stale_task.run(2000))
+    let verdict = std::thread::spawn(move || stale_task.run(2000))
         .join()
         .unwrap()
         .unwrap();
-    assert!(
-        core.complete_root_preflight(stale, 2200)
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(core.state().mempool().count(), 0);
-    assert!(
-        core.execute_root_preflight(&job, chain.tree(), 2200)
-            .unwrap()
-            .is_none()
-    );
-    let fresh = jobs
-        .into_iter()
-        .find_map(|e| {
-            if let MiningEffect::Preflight(j) = e {
-                Some(j)
-            } else {
-                None
-            }
-        })
-        .unwrap();
-    let completion = core
-        .execute_root_preflight(&fresh, chain.tree(), 2200)
-        .unwrap()
-        .unwrap();
-    let effects = core.complete_root_preflight(completion, 2200).unwrap();
+    let effects = core.complete_preflight(verdict, 2200).unwrap();
     assert!(
         effects
             .iter()
             .any(|e| matches!(e, MiningEffect::TransactionAdmitted { reply_id: 7, .. }))
     );
+    assert!(effects.iter().any(
+        |e| matches!(e, MiningEffect::Preflight(j) if j.tip_cid == "other" && !j.checks_policies)
+    ));
     assert_eq!(core.state().mempool().count(), 1);
+    assert!(
+        core.execute_root_preflight(&job, chain.tree(), 2200)
+            .unwrap()
+            .is_none(),
+        "the job is answered"
+    );
 }
 
 #[test]

@@ -196,48 +196,12 @@ fn detached_child_preflight_retries_parent_revision_and_fences_child_epoch() {
         .join()
         .unwrap()
         .unwrap();
-    let retry = take_job(
-        mining
-            .complete_child_preflight(done, root_core.tree(), 2100)
-            .unwrap(),
-    );
-    assert_eq!(retry.tip_epoch, job.tip_epoch);
-    assert!(mining.state().is_pending(&cid));
-    let task = mining
-        .prepare_child_preflight(&retry, &tree, root_core.tree())
-        .unwrap()
-        .unwrap();
-    let effects = mining
-        .complete_child_preflight(task.run(2100).unwrap(), root_core.tree(), 2100)
-        .unwrap();
+    // The parent gaining a header meanwhile does not hold up the answer.
+    let effects = mining.complete_preflight(done, 2100).unwrap();
     assert!(
         effects
             .iter()
             .any(|e| matches!(e, MiningEffect::TransactionRefused(7, _)))
     );
     assert!(!mining.state().is_pending(&cid));
-    // A -> B -> A cannot revive an older completion even with identical CIDs.
-    let old = mining
-        .prepare_child_preflight(&retry, &tree, root_core.tree())
-        .unwrap()
-        .unwrap();
-    for tip in ["other".to_owned(), child_cid] {
-        mining
-            .step(
-                MiningEvent::TipMoved(TipMove {
-                    tip_cid: tip,
-                    confirmed: Default::default(),
-                    returned: vec![],
-                    left: vec![],
-                }),
-                2200,
-            )
-            .unwrap();
-    }
-    assert!(
-        mining
-            .complete_child_preflight(old.run(2100).unwrap(), root_core.tree(), 2200)
-            .unwrap()
-            .is_empty()
-    );
 }

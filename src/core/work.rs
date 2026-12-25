@@ -16,52 +16,41 @@ pub struct WorkTemplate {
     pub targets: Vec<UInt256>,
     pub tip_cid: String,
     pub pool_version: u64,
-    pub expires_at: i64,
     pub digest: String,
     pub chains: Vec<TemplateChain>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum TemplateError {
-    #[error("unknown work")]
+    #[error("unknownWork")]
     UnknownWork,
-    #[error("expired work")]
-    Expired,
-    #[error("misses search target")]
+    #[error("missesSearchTarget")]
     MissesSearchTarget,
-    #[error("build failed")]
+    #[error("buildFailed")]
     BuildFailed,
     #[error("busy")]
     Busy,
-    #[error("context changed")]
-    ContextChanged,
+    /// The level has a backlog of blocks to execute first: it is syncing.
+    #[error("executing")]
+    Executing,
 }
+/// The work cache for external miners. Work never expires on a clock or with
+/// the tip: arrivals are memoryless, and work on an old tip is still work on
+/// that tip, its solution a side block. `capacity` is the only bound,
+/// least recently issued first out.
 #[derive(Debug, Clone)]
 pub struct WorkTemplateBook {
-    lifetime: i64,
     capacity: usize,
     templates: BTreeMap<String, WorkTemplate>,
     order: VecDeque<String>,
 }
-impl Default for WorkTemplateBook {
-    fn default() -> Self {
-        Self::new(30_000, 16)
-    }
-}
 impl WorkTemplateBook {
-    pub fn new(lifetime: i64, capacity: usize) -> Self {
-        assert!(lifetime > 0 && capacity > 0);
+    pub fn new(capacity: usize) -> Self {
+        assert!(capacity > 0);
         Self {
-            lifetime,
             capacity,
             templates: BTreeMap::new(),
             order: VecDeque::new(),
         }
-    }
-    pub fn lifetime(&self) -> i64 {
-        self.lifetime
-    }
-    pub fn capacity(&self) -> usize {
-        self.capacity
     }
     pub fn count(&self) -> usize {
         self.templates.len()
@@ -69,14 +58,15 @@ impl WorkTemplateBook {
     pub fn template(&self, id: &str) -> Option<&WorkTemplate> {
         self.templates.get(id)
     }
-    pub fn issue(&mut self, template: WorkTemplate, now: i64) -> WorkTemplate {
+    /// The most recently issued work, newest first.
+    pub fn recent(&self) -> impl Iterator<Item = &WorkTemplate> {
+        self.order.iter().rev().map(|id| &self.templates[id])
+    }
+    /// Issue `template`, or the one already issued under its ID.
+    pub fn issue(&mut self, template: WorkTemplate) -> WorkTemplate {
         self.order.retain(|id| *id != template.work_id);
         self.order.push_back(template.work_id.clone());
-        if let Some(existing) = self
-            .templates
-            .get(&template.work_id)
-            .filter(|t| now < t.expires_at)
-        {
+        if let Some(existing) = self.templates.get(&template.work_id) {
             return existing.clone();
         }
         self.templates
@@ -90,12 +80,8 @@ impl WorkTemplateBook {
         self.templates.remove(id);
         self.order.retain(|key| key != id);
     }
-    pub fn submission(&mut self, id: &str, nonce: u64, now: i64) -> Result<Block, TemplateError> {
+    pub fn submission(&self, id: &str, nonce: u64) -> Result<Block, TemplateError> {
         let template = self.templates.get(id).ok_or(TemplateError::UnknownWork)?;
-        if now >= template.expires_at {
-            self.discard(id);
-            return Err(TemplateError::Expired);
-        }
         let mut candidate = template.block.clone();
         candidate.nonce = nonce;
         if template.search_target == UInt256([0; 32])
@@ -104,9 +90,5 @@ impl WorkTemplateBook {
             return Err(TemplateError::MissesSearchTarget);
         }
         Ok(candidate)
-    }
-    pub fn invalidate_all(&mut self) {
-        self.templates.clear();
-        self.order.clear();
     }
 }

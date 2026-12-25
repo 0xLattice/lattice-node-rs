@@ -108,7 +108,6 @@ async fn lifetime_scenario(cancel_submit: bool) {
     let done = tokio::task::spawn_blocking(move || task.run())
         .await
         .unwrap();
-    let expected = done.fence.clone();
     inspect(&running.handle, move |host| {
         host.complete_template(done).unwrap()
     })
@@ -144,11 +143,6 @@ async fn lifetime_scenario(cancel_submit: bool) {
         host.storage
             .release_cached_volumes("template-side")
             .unwrap();
-        assert_eq!(
-            host.template_fence().unwrap(),
-            expected,
-            "side execution must not invalidate template basis"
-        );
         assert!(host.mining.state().templates().template(&id).is_some());
         host.storage.sweep().unwrap();
         host.storage.fetch_volume(&old).is_some()

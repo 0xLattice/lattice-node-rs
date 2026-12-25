@@ -1,37 +1,24 @@
-//! Assembly runs off the actor; only an unchanged whole-host basis may apply it.
+//! Assembly runs off the actor and is answered whatever moved meanwhile.
 use super::*;
 use crate::runtime::merged_template::{ChildTemplateContext, MergedTemplateBuildOutput};
 use crate::runtime::template::TemplateBuildError;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct LevelFence {
-    revision: u64,
-    executed: String,
-    header: String,
-    mining: Option<(u64, String, u64)>,
-    configuration: String,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Fence {
-    root_revision: u64,
-    root_epoch: u64,
-    root_tip: String,
-    root_pool: u64,
-    children: BTreeMap<Vec<String>, LevelFence>,
-}
+/// Issued templates on the tip whose content is kept from a sweep.
+const LEASED_TEMPLATES: usize = 16;
+
 pub(super) struct TemplateTask {
     session: acquire::Session,
     job: TemplateJob,
-    fence: Fence,
     anchor: Option<lattice_validation::DifficultyAnchor>,
     contexts: BTreeMap<Vec<String>, ChildTemplateContext>,
     content: crate::storage::ConnectionContent,
 }
 pub(super) struct TemplateCompletion {
     job: TemplateJob,
-    fence: Fence,
+    /// The child tips it was built on: a policy verdict counts on those.
+    child_tips: BTreeMap<Vec<String>, String>,
     output: Result<MergedTemplateBuildOutput, TemplateBuildError>,
-    content: Arc<crate::storage::ConnectionContent>,
+    content: Arc<crate::storage::ContentLease>,
     preserved: Result<(), crate::storage::StoreError>,
 }
 impl TemplateTask {
@@ -59,52 +46,19 @@ impl TemplateTask {
             Err(_) => Ok(()),
         });
         TemplateCompletion {
-            content: Arc::new(self.content),
+            content: Arc::new(self.content.into_lease()),
             preserved,
             job: self.job,
-            fence: self.fence,
+            child_tips: self
+                .contexts
+                .into_iter()
+                .filter_map(|(path, c)| Some((path, c.tip_cid?)))
+                .collect(),
             output,
         }
     }
 }
 impl Host {
-    fn template_fence(&self) -> anyhow::Result<Fence> {
-        let mut children = BTreeMap::new();
-        for path in self.levels.ordered() {
-            let tree = self.levels.get(&path).unwrap().tree();
-            let settings = self.child_settings.get(&path);
-            // Peer addresses do not change assembly. Everything that does is
-            // compared, including not-yet-executed child genesis configuration.
-            let configuration = content_id(&(
-                settings.and_then(|s| s.spec.as_ref()),
-                settings.and_then(|s| s.premine_recipient.as_ref()),
-                settings.map(|s| &s.genesis_transactions),
-            ))?;
-            children.insert(
-                path.clone(),
-                LevelFence {
-                    revision: tree.current_revision(),
-                    executed: tree.heaviest_executed_tip(&BTreeSet::new()),
-                    header: tree.canonical_tip().into(),
-                    mining: self.child_mining.get(&path).map(|m| {
-                        (
-                            m.core.state().tip_epoch(),
-                            m.core.state().tip_cid().into(),
-                            m.core.state().mempool().version(),
-                        )
-                    }),
-                    configuration,
-                },
-            );
-        }
-        Ok(Fence {
-            root_revision: self.chain.tree().current_revision(),
-            root_epoch: self.mining.state().tip_epoch(),
-            root_tip: self.mining.state().tip_cid().into(),
-            root_pool: self.mining.state().mempool().version(),
-            children,
-        })
-    }
     pub(super) fn prepare_template(
         &mut self,
         job: TemplateJob,
@@ -112,11 +66,6 @@ impl Host {
         if !self.mining.state().template_job_pending(&job) {
             return Ok(None);
         }
-        if job.pool_version != self.mining.state().mempool().version() {
-            self.event(MiningEvent::TemplateContextChanged(Box::new(job)))?;
-            return Ok(None);
-        }
-        let fence = self.template_fence()?;
         let contexts = self.child_templates(&job.tip_cid)?;
         let anchor = self.chain.tree().difficulty_anchor(&job.tip_cid).map(|a| {
             lattice_validation::DifficultyAnchor {
@@ -141,7 +90,6 @@ impl Host {
             session,
             content,
             job,
-            fence,
             contexts,
             anchor,
         }))
@@ -152,14 +100,9 @@ impl Host {
         if !self.mining.state().template_job_pending(&done.job) {
             return Ok(());
         }
-        if self.template_fence()? != done.fence {
-            return self.event(MiningEvent::TemplateContextChanged(Box::new(done.job)));
-        }
         match done.output {
             Ok(output) => {
-                // No policy verdict from an old child, pool or configuration
-                // may remove transactions in the current host.
-                self.child_policy_refused(&output.refused)?;
+                self.child_policy_refused(&output.refused, &done.child_tips)?;
                 self.event(MiningEvent::PolicyRefused {
                     tip_cid: done.job.tip_cid.clone(),
                     cids: output
@@ -195,14 +138,16 @@ impl Host {
             }
             true
         });
-        let time = now();
-        self.template_content.retain(|id, _| {
-            self.mining
-                .state()
-                .templates()
-                .template(id)
-                .is_some_and(|work| time < work.expires_at)
-        });
+        let mining = self.mining.state();
+        let leased: BTreeSet<_> = mining
+            .templates()
+            .recent()
+            .filter(|work| work.tip_cid == mining.tip_cid())
+            .take(LEASED_TEMPLATES)
+            .map(|work| work.work_id.as_str())
+            .collect();
+        self.template_content
+            .retain(|id, _| leased.contains(id.as_str()));
         // Fetch cancellation has its own network/lease cleanup; do not consume
         // those IDs before it runs at the top of the actor iteration.
         for id in closed {
@@ -309,8 +254,43 @@ mod tests {
         }
         (dir, host)
     }
+    #[tokio::test]
+    async fn miners_are_told_when_new_work_is_worth_fetching() {
+        use futures_util::StreamExt;
+        let (_dir, running) = fixture().await;
+        let handle = running.handle.clone();
+        let digest = || async {
+            let status = handle.request("/status", json!({})).await.unwrap().1;
+            status["templateDigest"].as_str().unwrap().to_owned()
+        };
+        let mut events = handle.mining_events();
+        let first = events.next().await.unwrap();
+        assert_eq!(first, digest().await);
+        let (code, work) = handle
+            .request("/mining/templates", json!({}))
+            .await
+            .unwrap();
+        assert_eq!((code, &work["templateDigest"]), (200, &json!(first)));
+        handle
+            .request("POST /hosted-chains", json!({"hostChain":["Nexus/Alpha"]}))
+            .await
+            .unwrap();
+        let second = timeout(Duration::from_secs(5), events.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(second, first);
+        assert_eq!(second, digest().await);
+        handle.shutdown().await;
+        running.task.await.unwrap().unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(5), events.next()).await,
+            Ok(None),
+            "the stream ends with the node"
+        );
+    }
     #[tokio::test(flavor = "current_thread")]
-    async fn actor_serves_commands_and_retries_all_waiters_after_child_only_change() {
+    async fn actor_serves_commands_and_answers_all_waiters_after_child_only_change() {
         let (_dir, running) = fixture().await;
         let handle = &running.handle;
         let (release, gate) = std::sync::mpsc::channel();
@@ -360,7 +340,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(code, 200, "{body}");
-            assert_ne!(body["workID"], "stale-child-basis");
+            assert_eq!(body["workID"], "stale-child-basis", "the build made");
         }
         inspect(handle, |host| {
             assert_eq!(host.mining.state().waiting_template_requests(), 0)
@@ -465,19 +445,11 @@ mod tests {
             .unwrap()
             .refused
             .insert(vec!["Nexus".into()], vec![cid.clone()]);
-        assert_eq!(
-            running
-                .handle
-                .request("POST /hosted-chains", json!({"hostChain":["Nexus/Alpha"]}))
-                .await
-                .unwrap()
-                .0,
-            200
-        );
+        completion.job.tip_cid = "a tip the chain has left".into();
         inspect(&running.handle, move |host| {
             host.complete_template(completion).unwrap();
-            // Inspect before the queued fresh assembly can run. An old verdict
-            // must not mutate this pool, even though it names a real live CID.
+            // A verdict taken on another tip must not mutate this pool, even
+            // though it names a real live CID.
             assert_eq!(host.mining.state().mempool().count(), 1);
             assert!(
                 host.mining
@@ -487,7 +459,7 @@ mod tests {
                     .iter()
                     .any(|item| item.cid == cid)
             );
-            assert_eq!(host.mining.state().waiting_template_requests(), 1);
+            assert_eq!(host.mining.state().waiting_template_requests(), 0);
         })
         .await;
         assert_eq!(
@@ -550,7 +522,7 @@ mod tests {
         assert_eq!(code, 200, "{body}");
     }
     #[tokio::test(flavor = "current_thread")]
-    async fn child_author_uses_fenced_worker_and_actor_stays_responsive() {
+    async fn child_author_uses_worker_and_actor_stays_responsive() {
         let (dir, running) = fixture_row(9).await;
         let handle = &running.handle;
         host_author_child(dir.path(), handle).await;

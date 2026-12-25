@@ -110,10 +110,6 @@ impl Host {
         Ok(())
     }
     pub(super) fn enqueue_child_mining(&mut self, path: &[String], effects: Vec<MiningEffect>) {
-        if let Some(mining) = self.child_mining.get(path) {
-            let epoch = mining.core.state().tip_epoch();
-            self.queue.retain(|work| !matches!(work, Work::ChildMining(queued_path,effect) if queued_path == path && matches!(effect.as_ref(), MiningEffect::Preflight(job) if job.tip_epoch != epoch)));
-        }
         self.queue.extend(
             effects
                 .into_iter()
@@ -213,13 +209,15 @@ impl Host {
     pub(super) fn child_policy_refused(
         &mut self,
         refused: &BTreeMap<Vec<String>, Vec<String>>,
+        tips: &BTreeMap<Vec<String>, String>,
     ) -> anyhow::Result<()> {
         for (path, cids) in refused {
-            if let Some(mining) = self.child_mining.get_mut(path) {
-                let tip = mining.core.state().tip_cid().to_owned();
+            if let Some(mining) = self.child_mining.get_mut(path)
+                && let Some(tip) = tips.get(path)
+            {
                 let effects = mining.core.step(
                     MiningEvent::PolicyRefused {
-                        tip_cid: tip,
+                        tip_cid: tip.clone(),
                         cids: cids.clone(),
                     },
                     now(),

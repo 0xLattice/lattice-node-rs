@@ -13,6 +13,7 @@ impl BundleCache {
             let db = Connection::open(directory.join("volume-bundles.db"))?;
             db.busy_timeout(Duration::from_millis(100))?;
             db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; CREATE TABLE IF NOT EXISTS volume_bundles(root TEXT PRIMARY KEY,roots BLOB NOT NULL) WITHOUT ROWID;")?;
+            lattice_volume_broker::limit_log(&db)?;
             Ok(db)
         };
         Self(open().ok().map(Mutex::new))

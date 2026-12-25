@@ -16,7 +16,7 @@ mod connection_content;
 mod journal;
 mod lifecycle;
 mod materialized;
-pub(crate) use connection_content::ConnectionContent;
+pub(crate) use connection_content::{ConnectionContent, ContentLease};
 pub use materialized::*;
 mod proof;
 mod recovery;
@@ -79,6 +79,7 @@ impl NodeStore {
             return Err(StoreError::Corrupt("WAL unavailable".into()));
         }
         db.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
+        lattice_volume_broker::limit_log(&db)?;
         Ok(Self {
             db: turn::GatedConnection::new(db),
             nexus_genesis_cid: genesis,

@@ -1,6 +1,7 @@
 //! Immutable read snapshots: HTTP never enters the command queue or replays the
 //! journal. Publication follows completed actor work and durable recovery.
 use super::*;
+use crate::core::work::TemplateError;
 use lattice_block_tree::ChainTree;
 use std::sync::RwLock;
 
@@ -8,6 +9,7 @@ use std::sync::RwLock;
 pub(super) struct PublishedHealth(
     Arc<RwLock<BTreeMap<String, Value>>>,
     Arc<std::sync::atomic::AtomicUsize>,
+    Arc<tokio::sync::watch::Sender<String>>,
 );
 impl PublishedHealth {
     pub(super) fn read(&self, route: &str) -> (u16, Value) {
@@ -18,7 +20,7 @@ impl PublishedHealth {
         // Deliberately exact: an unhosted path, even with retained facts, is 404.
         match self.0.read().unwrap().get(&path).cloned() {
             Some(value) => (200, value),
-            None => (404, json!({"error":"not found"})),
+            None => (404, json!({"error":{"message":"unknownChain"}})),
         }
     }
 }
@@ -39,7 +41,73 @@ fn snapshot(tree: &ChainTree, path: &[String], genesis: &str, count: usize, byte
     value
 }
 impl Host {
-    pub(super) fn publish_health(&self) {
+    /// Why no template is built now.
+    pub(super) fn template_refusal(&self) -> Option<TemplateError> {
+        if self.chain.holds_backlog() {
+            Some(TemplateError::Executing)
+        } else if !self.mining.state().template_request_available() {
+            Some(TemplateError::Busy)
+        } else {
+            None
+        }
+    }
+    /// The digest a template built now would carry. Selection runs only when
+    /// a tip, a pool, or what is mined changes.
+    pub(super) fn template_digest(&mut self) -> String {
+        use crate::runtime::merged_template::{DigestLevel, merged_template_digest};
+        let mined = !self.chain.holds_backlog();
+        let unmined = self.unmined_children();
+        let root = self.mining.state();
+        let mut key = format!("{mined}/{}/{}", root.tip_cid(), root.mempool().version());
+        let mut levels = vec![];
+        for path in self.levels.ordered() {
+            if !mined || unmined.contains(&path) {
+                continue;
+            }
+            let tree = self.levels.get(&path).unwrap().tree();
+            let tip = tree.heaviest_executed_tip(&BTreeSet::new());
+            let tip = if tree.is_executed(&tip) {
+                tip
+            } else {
+                String::new()
+            };
+            let weighed = !tree.canonical_tip().is_empty();
+            let pool = self.child_mining.get(&path).map(|m| m.core.state());
+            let version = pool.map_or(0, |s| s.mempool().version());
+            key += &format!("\n{}:{tip}/{weighed}/{version}", path.join("/"));
+            levels.push((path, tip, weighed, pool));
+        }
+        if key != self.digest.0 {
+            let next: Vec<_> = levels
+                .iter()
+                .map(|(.., pool)| pool.map(|s| s.next_block()).unwrap_or_default())
+                .collect();
+            let (tip, own) = if mined {
+                (root.tip_cid(), root.next_block())
+            } else {
+                ("", vec![])
+            };
+            let levels = levels
+                .iter()
+                .zip(&next)
+                .map(|((path, tip, weighed, _), transactions)| DigestLevel {
+                    path,
+                    tip,
+                    weighed: *weighed,
+                    transactions,
+                })
+                .collect();
+            self.digest = (key, merged_template_digest(tip, &own, levels));
+        }
+        self.digest.1.clone()
+    }
+    pub(super) fn publish_health(&mut self) {
+        let digest = self.template_digest();
+        self.health.2.send_if_modified(|published| {
+            let changed = *published != digest;
+            *published = digest;
+            changed
+        });
         let pool = self.mining.state().mempool();
         let mut values = BTreeMap::from([(
             "Nexus".into(),
@@ -77,6 +145,25 @@ impl Host {
 }
 
 impl HostHandle {
+    /// The template digest now, then each new one, until the node stops. A
+    /// slow reader skips to the latest.
+    pub fn mining_events(&self) -> futures_util::stream::BoxStream<'static, String> {
+        let digests = self.health.2.subscribe();
+        let commands = self.commands.clone();
+        Box::pin(futures_util::stream::unfold(
+            (digests, commands, true),
+            |(mut digests, commands, first)| async move {
+                if !first {
+                    tokio::select! {
+                        changed = digests.changed() => changed.ok()?,
+                        _ = commands.closed() => return None,
+                    }
+                }
+                let digest = digests.borrow_and_update().clone();
+                Some((digest, (digests, commands, false)))
+            },
+        ))
+    }
     /// Root operator metrics from published state, never the actor mailbox.
     pub fn metrics(&self, process_start_time: f64) -> String {
         let values = self.health.0.read().unwrap();

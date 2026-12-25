@@ -11,24 +11,22 @@ use std::{
 pub enum MempoolError {
     #[error("unresolved transaction")]
     Unresolved,
-    #[error("transaction too large")]
+    #[error("tooLarge")]
     TooLarge,
-    #[error("pool full")]
+    #[error("full")]
     Full,
-    #[error("invalid state")]
+    #[error("invalidState")]
     InvalidState,
-    #[error("insufficient funds")]
+    #[error("insufficientFunds")]
     InsufficientFunds,
-    #[error("replacement fee too low")]
+    #[error("feeTooLow")]
     FeeTooLow,
-    #[error("below relay fee")]
+    #[error("belowMinRelayFee")]
     BelowMinRelayFee,
-    #[error("nonce ahead")]
+    #[error("nonceAhead")]
     NonceAhead,
-    #[error("content unavailable")]
+    #[error("unavailable")]
     Unavailable,
-    #[error("context changed")]
-    ContextChanged,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MempoolDisposition {
@@ -479,7 +477,7 @@ impl Mempool {
         transaction: &Transaction,
         spec: &ChainSpec,
         added_at: i64,
-        balances: &BTreeMap<String, u64>,
+        balances: Option<&BTreeMap<String, u64>>,
     ) -> Result<MempoolMutation, MempoolError> {
         use MempoolError::*;
         let entry = self.measure(transaction, spec, added_at)?;
@@ -508,6 +506,23 @@ impl Mempool {
             }
         }
         let claims_conflict = !displaced.is_empty();
+        // None were read on this tip: it takes free room only, displacing and
+        // shedding nothing, and the recheck that follows rebalances.
+        let Some(balances) = balances else {
+            if claims_conflict
+                || self.count() >= self.limits.max_count
+                || entry.size > self.limits.max_bytes - self.byte_count
+            {
+                return Err(Full);
+            }
+            let item = entry.item.clone();
+            self.insert(entry);
+            return Ok(MempoolMutation {
+                transaction_cid: Some(cid),
+                inserted: Some(item),
+                ..Default::default()
+            });
+        };
         for (account, debit) in &entry.debits {
             for e in self
                 .shed(

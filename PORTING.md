@@ -239,7 +239,7 @@ traces compare each operation's error, replaced/evicted/removed IDs, pool bytes,
 version, deterministic contents, next-block order and projected fees. They vary
 block count, pool count, relay floor, debits, nonce/action/deposit/receipt/withdrawal
 claims, rebalances and clears. Regenerate with
-`python3 tools/generate-mempool-vectors.py`. Separate invariants cover sparse
+`python3 tools/generate-reducer-vectors.py`. Separate invariants cover sparse
 balance authentication and full-width fee-weight products. This finite corpus
 is not all malformed transaction inputs or a proof of policy/signature admission.
 
@@ -256,7 +256,7 @@ durable/reply/job effects, template coalescing and build completion, and submitt
 nonce handling. Its 314-turn actual Swift corpus compares every emitted effect
 and pool/pending/template state, including stale verdicts across A→B→A. Pending
 slot counts currently scan the bounded admission map instead of Swift's cached
-counters. Reproduce with `tools/generate-mining-vectors.py` against the same full
+counters. Reproduce with `tools/generate-reducer-vectors.py` against the same full
 pinned Swift cache; do not run while another oracle modifies that cache.
 
 `DurableMiningCore` clones a turn, stores complete transaction boundaries and

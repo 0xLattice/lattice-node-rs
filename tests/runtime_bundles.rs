@@ -18,7 +18,7 @@ async fn authenticated_peer_receives_exact_block_bundle_and_nonblock_singleton()
     let b_store = Arc::new(NodeStorage::open(b_dir.path(), root, "test").unwrap());
     b_store.cache_volumes("test", &volumes).unwrap();
     let block: lattice_primitives::Block =
-        lattice_cashew::cbor::decode(&volumes.iter().find_map(|v| v.entries.get(root)).unwrap())
+        lattice_cashew::cbor::decode(volumes.iter().find_map(|v| v.entries.get(root)).unwrap())
             .unwrap();
     let spec = block.spec.raw_cid.clone();
     let mut a = Network::bind(

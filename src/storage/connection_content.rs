@@ -10,6 +10,11 @@ use std::sync::Arc;
 
 pub(crate) struct ConnectionContent {
     snapshot: DiskReadSnapshot,
+    lease: ContentLease,
+}
+/// The retained content alone. A snapshot is an open read transaction, and
+/// while one is open the database's log cannot be reused.
+pub(crate) struct ContentLease {
     state_jobs: Mutex<BTreeSet<String>>,
     read_job: String,
     original_jobs: Vec<String>,
@@ -53,11 +58,16 @@ impl ConnectionContent {
     ) -> Self {
         Self {
             snapshot,
-            state_jobs: Mutex::new(BTreeSet::new()),
-            read_job: format!("connection-read-{cid}"),
-            original_jobs,
-            storage,
+            lease: ContentLease {
+                state_jobs: Mutex::new(BTreeSet::new()),
+                read_job: format!("connection-read-{cid}"),
+                original_jobs,
+                storage,
+            },
         }
+    }
+    pub(crate) fn into_lease(self) -> ContentLease {
+        self.lease
     }
     pub(crate) fn snapshot(&self) -> &DiskReadSnapshot {
         &self.snapshot
@@ -89,7 +99,9 @@ impl ConnectionContent {
                 )
                 .collect(),
         };
-        self.storage.record_serving_bundle(&header.raw_cid, &source);
+        self.lease
+            .storage
+            .record_serving_bundle(&header.raw_cid, &source);
         let db = Connection::open("")?;
         db.execute_batch("PRAGMA temp_store=FILE; PRAGMA cache_size=-1024; PRAGMA journal_mode=OFF; CREATE TABLE frontier(root TEXT PRIMARY KEY,done INTEGER NOT NULL DEFAULT 0); CREATE INDEX ready ON frontier(done,root); CREATE TABLE states(state TEXT,root TEXT,header BLOB,done INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(state,root)); CREATE INDEX state_ready ON states(state,done,root);")?;
         if let Some(block) = header.node.as_deref() {
@@ -130,12 +142,13 @@ impl ConnectionContent {
             // child data cannot change the already-authenticated root verdict.
             for (cid, bytes) in &volume.entries {
                 if let Ok(block) = cbor::decode::<Block>(bytes) {
-                    self.storage.record_serving_bundle(cid, &source);
+                    self.lease.storage.record_serving_bundle(cid, &source);
                     self.preserve_state(&db, &source, &block.post_state)?;
                 }
             }
-            self.storage
-                .cache_volumes(&self.read_job, std::slice::from_ref(&volume))?;
+            self.lease
+                .storage
+                .cache_volumes(&self.lease.read_job, std::slice::from_ref(&volume))?;
             for cid in references(&volume)? {
                 db.execute("INSERT OR IGNORE INTO frontier(root) VALUES(?1)", [&cid])?;
             }
@@ -149,8 +162,8 @@ impl ConnectionContent {
         state: &lattice_primitives::LatticeStateHeader,
     ) -> Result<(), StoreError> {
         use super::retention::StateHeader;
-        let job = format!("connection-state:{}:{}", state.raw_cid, self.read_job);
-        if !self.state_jobs.lock().unwrap().insert(job.clone()) {
+        let job = format!("connection-state:{}:{}", state.raw_cid, self.lease.read_job);
+        if !self.lease.state_jobs.lock().unwrap().insert(job.clone()) {
             return Ok(());
         }
         let first = StateHeader::State(state.clone());
@@ -189,7 +202,7 @@ impl ConnectionContent {
             let Ok(children) = children else {
                 continue;
             };
-            self.storage.cache_volumes(&job, &volumes)?;
+            self.lease.storage.cache_volumes(&job, &volumes)?;
             for child in children {
                 db.execute(
                     "INSERT OR IGNORE INTO states(state,root,header) VALUES(?1,?2,?3)",
@@ -200,7 +213,7 @@ impl ConnectionContent {
         Ok(())
     }
 }
-impl Drop for ConnectionContent {
+impl Drop for ContentLease {
     fn drop(&mut self) {
         for job in self
             .original_jobs

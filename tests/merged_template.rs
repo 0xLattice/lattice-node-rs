@@ -36,7 +36,6 @@ fn level_fit_preserves_root_and_carries_bound_child() {
     let job = TemplateJob {
         id: 1,
         tip_cid: cid,
-        tip_epoch: 0,
         pool_version: 0,
         transactions: vec![],
         request: TemplateRequest::default(),
@@ -58,6 +57,7 @@ fn level_fit_preserves_root_and_carries_bound_child() {
         genesis_transactions: vec![],
         genesis_target: previous.target,
         below_act_on_tip: false,
+        mined: true,
     };
     let contexts = BTreeMap::from([(child_path.clone(), context.clone())]);
     let built = build_merged_template(&job, &source, input.timestamp, None, &contexts).unwrap();

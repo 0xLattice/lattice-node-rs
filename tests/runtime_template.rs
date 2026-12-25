@@ -18,7 +18,6 @@ fn fixture() -> (TemplateJob, BTreeMap<String, Vec<u8>>, Block) {
         TemplateJob {
             id: 1,
             tip_cid: cid,
-            tip_epoch: 0,
             pool_version: 0,
             transactions: vec![],
             request: TemplateRequest::default(),

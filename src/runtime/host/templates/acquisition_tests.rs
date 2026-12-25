@@ -38,6 +38,7 @@ async fn scenario(index: usize) {
         })
         .cloned()
         .collect();
+    let policies: Vec<_> = policy_volumes.iter().map(|v| v.root.clone()).collect();
     let local = start(HostConfig {
         directory: local_dir.path().into(),
         genesis_cid: genesis.clone(),
@@ -75,7 +76,9 @@ async fn scenario(index: usize) {
         let(tx,rx)=oneshot::channel();host.api("/mining/templates".into(),json!({"recipients":[{"chainPath":["Nexus"],"address":lattice_cashew::cid_for_bytes(0x71,b"lazy-worker-reward")} ]}),tx).unwrap();
         let index=host.queue.iter().position(|w|matches!(w,Work::Mining(e) if matches!(e.as_ref(),MiningEffect::BuildTemplate(_)))).unwrap();
         let Work::Mining(effect)=host.queue.remove(index).unwrap() else {unreachable!()};
-        let MiningEffect::BuildTemplate(job)=*effect else {unreachable!()};
+        let MiningEffect::BuildTemplate(mut job)=*effect else {unreachable!()};
+        // One transaction, so that the chain's policies are read and run.
+        job.transactions=vec![Transaction::new(BTreeMap::new(),Header::new(lattice_primitives::TransactionBody{account_actions:vec![],actions:vec![],deposit_actions:vec![],receipt_actions:vec![],withdrawal_actions:vec![],signers:vec!["a".into()],nonce:0,chain_path:vec!["Nexus".into()]}).unwrap())];
         let mut task=host.prepare_template(job).unwrap().unwrap();
         task.content=crate::storage::ConnectionContent::new(target.preflight_snapshot().unwrap(),target,"remote-template",vec![]);
         (task,rx)
@@ -96,21 +99,12 @@ async fn scenario(index: usize) {
     })
     .await;
     empty.sweep().unwrap();
-    if index == 27 {
-        for policy in &output
-            .build
-            .block
-            .spec
-            .node
-            .as_deref()
-            .unwrap()
-            .wasm_policies
-        {
-            assert!(
-                empty.fetch_volume(&policy.module_cid).is_some(),
-                "remote-only policy must survive completed session/cache eviction"
-            );
-        }
+    assert_eq!(policies.is_empty(), index != 27);
+    for policy in policies {
+        assert!(
+            empty.fetch_volume(&policy).is_some(),
+            "remote-only policy must survive completed session/cache eviction"
+        );
     }
     assert!(
         empty.fetch_volume(&state).is_some(),

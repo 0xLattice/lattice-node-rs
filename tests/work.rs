@@ -32,7 +32,7 @@ fn root() -> Block {
         nonce: 0,
     }
 }
-fn template(id: &str, expires: i64) -> WorkTemplate {
+fn template(id: &str) -> WorkTemplate {
     WorkTemplate {
         work_id: id.into(),
         block: root(),
@@ -40,37 +40,28 @@ fn template(id: &str, expires: i64) -> WorkTemplate {
         targets: vec![],
         tip_cid: "tip".into(),
         pool_version: 0,
-        expires_at: expires,
         digest: String::new(),
         chains: vec![],
     }
 }
 #[test]
-fn work_issue_retains_live_id_refreshes_order_and_expires_exactly() {
-    let mut book = WorkTemplateBook::new(100, 2);
-    book.issue(template("a", 100), 0);
-    book.issue(template("b", 200), 0);
-    let old = book.issue(template("a", 900), 1);
-    assert_eq!(old.expires_at, 100);
-    book.issue(template("c", 200), 2);
-    assert!(book.template("b").is_none());
-    assert_eq!(book.submission("a", 123, 99).unwrap().nonce, 123);
+fn work_is_kept_until_newer_work_needs_its_place() {
+    let mut book = WorkTemplateBook::new(2);
+    book.issue(template("a"));
+    book.issue(template("b"));
+    book.issue(template("a"));
+    book.issue(template("c"));
     assert_eq!(
-        book.submission("a", 123, 100).unwrap_err(),
-        TemplateError::Expired
+        book.submission("b", 123).unwrap_err(),
+        TemplateError::UnknownWork,
+        "the least recently issued goes first"
     );
-    assert_eq!(
-        book.submission("a", 123, 101).unwrap_err(),
-        TemplateError::UnknownWork
-    );
-    let mut zero = template("zero", 200);
+    assert_eq!(book.submission("a", 123).unwrap().nonce, 123);
+    let mut zero = template("zero");
     zero.search_target = UInt256([0; 32]);
-    book.issue(zero, 102);
+    book.issue(zero);
     assert_eq!(
-        book.submission("zero", 0, 103).unwrap_err(),
+        book.submission("zero", 0).unwrap_err(),
         TemplateError::MissesSearchTarget
     );
-    assert!(book.template("zero").is_some());
-    book.invalidate_all();
-    assert_eq!(book.count(), 0);
 }

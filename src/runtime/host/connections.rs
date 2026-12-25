@@ -721,21 +721,8 @@ mod tests {
                 .release_cached_volumes("replacement-state")
                 .unwrap();
             // Issued template leases are independently valid owners now.
-            // Expire setup templates through the real book, then prune their
-            // leases so this fixture isolates the completed root result.
-            for work_id in host.template_content.keys().cloned().collect::<Vec<_>>() {
-                host.mining
-                    .step(
-                        MiningEvent::SubmitWork {
-                            reply_id: u64::MAX,
-                            work_id,
-                            nonce: 0,
-                        },
-                        i64::MAX,
-                    )
-                    .unwrap();
-            }
-            host.cancel_abandoned_templates();
+            // Drop them so this fixture isolates the completed root result.
+            host.template_content.clear();
             host.maintain_retention();
             host.storage.sweep().unwrap();
             assert!(

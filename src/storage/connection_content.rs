@@ -20,6 +20,43 @@ pub(crate) struct ContentLease {
     original_jobs: Vec<String>,
     storage: Arc<NodeStorage>,
 }
+/// What a preservation has yet to write: written together, as each commit
+/// waits for the disk, and before it takes much memory.
+#[derive(Default)]
+struct Unwritten {
+    volumes: BTreeMap<String, SerializedVolume>,
+    jobs: BTreeMap<String, BTreeSet<String>>,
+    bytes: usize,
+}
+impl Unwritten {
+    const LIMIT: usize = 8 << 20;
+    fn add(
+        &mut self,
+        storage: &NodeStorage,
+        job: &str,
+        volumes: impl IntoIterator<Item = SerializedVolume>,
+    ) -> Result<(), StoreError> {
+        let roots = self.jobs.entry(job.into()).or_default();
+        for volume in volumes {
+            roots.insert(volume.root.clone());
+            if !self.volumes.contains_key(&volume.root) {
+                self.bytes += volume.entries.values().map(Vec::len).sum::<usize>();
+                self.volumes.insert(volume.root.clone(), volume);
+            }
+        }
+        if self.bytes > Self::LIMIT {
+            self.write(storage)?;
+        }
+        Ok(())
+    }
+    fn write(&mut self, storage: &NodeStorage) -> Result<(), StoreError> {
+        let Self { volumes, jobs, .. } = std::mem::take(self);
+        if volumes.is_empty() {
+            return Ok(());
+        }
+        storage.cache_batch(&volumes.into_values().collect::<Vec<_>>(), &jobs)
+    }
+}
 struct Sources<'a> {
     snapshot: &'a DiskReadSnapshot,
     volumes: &'a [SerializedVolume],
@@ -113,8 +150,9 @@ impl ConnectionContent {
             .record_serving_bundle(&header.raw_cid, &source);
         let db = Connection::open("")?;
         db.execute_batch("PRAGMA temp_store=FILE; PRAGMA cache_size=-1024; PRAGMA journal_mode=OFF; CREATE TABLE frontier(root TEXT PRIMARY KEY,done INTEGER NOT NULL DEFAULT 0); CREATE INDEX ready ON frontier(done,root); CREATE TABLE states(state TEXT,root TEXT,header BLOB,done INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(state,root)); CREATE INDEX state_ready ON states(state,done,root);")?;
+        let mut unwritten = Unwritten::default();
         if let Some(block) = header.node.as_deref() {
-            self.preserve_state(&db, &source, &block.post_state)?;
+            self.preserve_state(&db, &source, &block.post_state, &mut unwritten)?;
         }
         db.execute("INSERT INTO frontier(root) VALUES(?1)", [&header.raw_cid])?;
         loop {
@@ -152,23 +190,22 @@ impl ConnectionContent {
             for (cid, bytes) in &volume.entries {
                 if let Ok(block) = cbor::decode::<Block>(bytes) {
                     self.lease.storage.record_serving_bundle(cid, &source);
-                    self.preserve_state(&db, &source, &block.post_state)?;
+                    self.preserve_state(&db, &source, &block.post_state, &mut unwritten)?;
                 }
             }
-            self.lease
-                .storage
-                .cache_volumes(&self.lease.read_job, std::slice::from_ref(&volume))?;
             for cid in references(&volume)? {
                 db.execute("INSERT OR IGNORE INTO frontier(root) VALUES(?1)", [&cid])?;
             }
+            unwritten.add(&self.lease.storage, &self.lease.read_job, [volume])?;
         }
-        Ok(())
+        unwritten.write(&self.lease.storage)
     }
     fn preserve_state(
         &self,
         db: &Connection,
         source: &Sources<'_>,
         state: &lattice_primitives::LatticeStateHeader,
+        unwritten: &mut Unwritten,
     ) -> Result<(), StoreError> {
         use super::retention::StateHeader;
         let job = format!("connection-state:{}:{}", state.raw_cid, self.lease.read_job);
@@ -211,7 +248,7 @@ impl ConnectionContent {
             let Ok(children) = children else {
                 continue;
             };
-            self.lease.storage.cache_volumes(&job, &volumes)?;
+            unwritten.add(&self.lease.storage, &job, volumes)?;
             for child in children {
                 db.execute(
                     "INSERT OR IGNORE INTO states(state,root,header) VALUES(?1,?2,?3)",
@@ -224,14 +261,12 @@ impl ConnectionContent {
 }
 impl Drop for ContentLease {
     fn drop(&mut self) {
-        for job in self
+        let jobs = self
             .original_jobs
             .iter()
             .chain(std::iter::once(&self.read_job))
-            .chain(self.state_jobs.get_mut().unwrap().iter())
-        {
-            let _ = self.storage.release_cached_volumes(job);
-        }
+            .chain(self.state_jobs.get_mut().unwrap().iter());
+        let _ = self.storage.release_cached_jobs(jobs.map(String::as_str));
     }
 }
 impl NodeStorage {
@@ -512,7 +547,11 @@ mod tests {
                 entries: BTreeMap::new(),
             };
             let lazy = lattice_primitives::LatticeStateHeader::from_cid(&state.raw_cid).unwrap();
-            content.preserve_state(&db, &source, &lazy).unwrap();
+            let mut unwritten = Unwritten::default();
+            content
+                .preserve_state(&db, &source, &lazy, &mut unwritten)
+                .unwrap();
+            unwritten.write(&storage).unwrap();
             storage.sweep().unwrap();
             for root in &roots {
                 assert!(storage.fetch_volume(root).is_some());

@@ -91,9 +91,9 @@ impl NodeStorage {
         log_id: &str,
     ) -> Result<(), StoreError> {
         let _turn = self.turn.lock().unwrap();
-        self.broker.store_volumes_local(volumes)?;
         let roots = volumes.iter().map(|v| v.root.clone()).collect();
-        self.broker.merge_retained_roots(&self.scope, &roots)?;
+        self.broker
+            .store_retained(volumes, &BTreeMap::from([(self.scope.clone(), roots)]))?;
         self.store.stage_node_facts(levels, log_id)
     }
     /// Sweep and content-first writes share a lock: new volumes cannot be swept
@@ -204,40 +204,49 @@ impl NodeStorage {
     /// here, while protocol closure/validity is decided by the actual validator.
     pub fn cache_volumes(&self, job: &str, volumes: &[SerializedVolume]) -> Result<(), StoreError> {
         let _turn = self.turn.lock().unwrap();
-        self.broker.store_volumes_local(volumes)?;
-        self.broker.merge_retained_roots(
-            &format!("{}:fetch:{job}", self.scope),
-            &volumes.iter().map(|v| v.root.clone()).collect(),
+        let roots = volumes.iter().map(|v| v.root.clone()).collect();
+        self.broker.store_retained(
+            volumes,
+            &BTreeMap::from([(format!("{}:fetch:{job}", self.scope), roots)]),
         )?;
         Ok(())
+    }
+    /// Volumes of several jobs, in one commit.
+    pub(crate) fn cache_batch(
+        &self,
+        volumes: &[SerializedVolume],
+        jobs: &BTreeMap<String, Roots>,
+    ) -> Result<(), StoreError> {
+        let _turn = self.turn.lock().unwrap();
+        let scopes = jobs
+            .iter()
+            .map(|(job, roots)| (format!("{}:fetch:{job}", self.scope), roots.clone()))
+            .collect();
+        Ok(self.broker.store_retained(volumes, &scopes)?)
     }
     /// Startup discards incomplete job leases. Durable journal and local-pool
     /// scopes own their content independently, so crash debris grants no facts.
     pub fn reconcile_cached_volumes(&self) -> Result<(), StoreError> {
         let _turn = self.turn.lock().unwrap();
-        for scope in self
+        let scopes = self
             .broker
-            .retained_scopes(&format!("{}:fetch:", self.scope))?
-        {
-            self.release_cached_scope(&scope)?;
-        }
+            .retained_scopes(&format!("{}:fetch:", self.scope))?;
+        self.broker.release_scopes(&scopes)?;
         Ok(())
     }
     pub fn release_cached_volumes(&self, job: &str) -> Result<(), StoreError> {
-        let _turn = self.turn.lock().unwrap();
-        let scope = format!("{}:fetch:{job}", self.scope);
-        self.release_cached_scope(&scope)
+        self.release_cached_jobs([job])
     }
-    fn release_cached_scope(&self, scope: &str) -> Result<(), StoreError> {
-        let mut after = String::new();
-        loop {
-            let roots = self.broker.retained_roots_page(scope, &after, 256)?;
-            let Some(last) = roots.last().cloned() else {
-                break;
-            };
-            self.broker.release_retained_roots(scope, &roots)?;
-            after = last;
-        }
+    pub(crate) fn release_cached_jobs<'a>(
+        &self,
+        jobs: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), StoreError> {
+        let _turn = self.turn.lock().unwrap();
+        let scopes: Vec<_> = jobs
+            .into_iter()
+            .map(|job| format!("{}:fetch:{job}", self.scope))
+            .collect();
+        self.broker.release_scopes(&scopes)?;
         Ok(())
     }
     pub fn serving_volume(&self, root: &str) -> Result<Option<SerializedVolume>, StoreError> {

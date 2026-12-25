@@ -283,7 +283,7 @@ impl ChildChainCore {
     /// spec accompany its bytes; a header alone cannot establish child work.
     pub fn served_entries(&self, cids: &[String]) -> Result<Vec<HeaderEntry>, StoreError> {
         let path = self.tree.context().unwrap().path();
-        let proofs = self.storage.journal().saved_proofs(path, cids)?;
+        let proofs = self.storage.journal().saved_proofs(path, cids, None)?;
         let mut entries = Vec::new();
         for cid in cids {
             if !self.tree.contains(cid) {
@@ -641,10 +641,10 @@ impl ChildChainCore {
     ) -> Result<(Option<ChildExecutionTask>, ChainEffects), StoreError> {
         self.connecting(job.block_hash())?;
         let path = self.tree.context().unwrap().path().to_vec();
-        let mut saved = self
-            .storage
-            .journal()
-            .saved_proofs(&path, &[job.block_hash().into()])?;
+        let mut saved =
+            self.storage
+                .journal()
+                .saved_proofs(&path, &[job.block_hash().into()], None)?;
         let proof = saved
             .remove(job.block_hash())
             .unwrap_or_default()

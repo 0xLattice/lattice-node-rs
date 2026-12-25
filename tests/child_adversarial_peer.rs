@@ -231,7 +231,7 @@ async fn scenario(forged: bool) {
         assert!(
             stored
                 .journal()
-                .saved_proofs(&path, std::slice::from_ref(&child_cid))
+                .saved_proofs(&path, std::slice::from_ref(&child_cid), None)
                 .unwrap()
                 .get(&child_cid)
                 .is_none_or(Vec::is_empty)

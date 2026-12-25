@@ -343,7 +343,7 @@ fn saved_proofs_are_path_bound_and_bad_rows_are_removed() {
     let path = vec!["Nexus".into(), "Alpha".into()];
     assert_eq!(
         store
-            .saved_proofs(&path, std::slice::from_ref(&child))
+            .saved_proofs(&path, std::slice::from_ref(&child), None)
             .unwrap()[&child],
         vec![proof]
     );
@@ -352,7 +352,7 @@ fn saved_proofs_are_path_bound_and_bad_rows_are_removed() {
         .unwrap();
     assert!(
         store
-            .saved_proofs(&path, std::slice::from_ref(&child))
+            .saved_proofs(&path, std::slice::from_ref(&child), None)
             .unwrap()
             .is_empty()
     );

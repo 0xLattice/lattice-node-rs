@@ -352,7 +352,7 @@ fn child_parent_wake_durability_and_rehosting() {
     assert!(
         !storage
             .journal()
-            .saved_proofs(&path, &[cid.into()])
+            .saved_proofs(&path, &[cid.into()], None)
             .unwrap()[cid]
             .is_empty()
     );

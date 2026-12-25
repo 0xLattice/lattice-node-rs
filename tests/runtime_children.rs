@@ -292,7 +292,7 @@ async fn hosted_actor_syncs_proof_bound_child_and_recovers() {
     assert!(
         !reopened
             .journal()
-            .saved_proofs(&path, std::slice::from_ref(&child_cid))
+            .saved_proofs(&path, std::slice::from_ref(&child_cid), None)
             .unwrap()[&child_cid]
             .is_empty()
     );

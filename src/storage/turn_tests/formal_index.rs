@@ -40,7 +40,7 @@ pub(super) fn grouped(storage: &NodeStorage, path: &[String], cids: &[String]) -
         .iter()
         .map(|cid| storage.journal().header(cid).unwrap().is_some())
         .collect();
-    let proofs = storage.journal().saved_proofs(path, cids).unwrap();
+    let proofs = storage.journal().saved_proofs(path, cids, None).unwrap();
     json!({"batches":snapshot.batches.len(),"headers":headers,"proofs":proofs.len(),
         "cursor":snapshot.cursors.get("proof-peer").map_or(0,|v|v.position)})
 }

@@ -98,7 +98,7 @@ impl Host {
                 let upstream = if path.len() > 2 {
                     self.storage
                         .journal()
-                        .saved_proofs(&path[..path.len() - 1], &[job.carrier().to_owned()])?
+                        .saved_proofs(&path[..path.len() - 1], &[job.carrier().to_owned()], None)?
                         .remove(job.carrier())
                         .unwrap_or_default()
                 } else {
@@ -125,7 +125,10 @@ impl Host {
                     .map_err(|error| error.context(FailedProofTurn))?;
             }
             if !work.lookup.is_empty() {
-                let found = self.storage.journal().saved_proofs(path, &work.lookup)?;
+                let found = self
+                    .storage
+                    .journal()
+                    .saved_proofs(path, &work.lookup, None)?;
                 for cid in work.lookup {
                     self.levels
                         .get_mut(path)

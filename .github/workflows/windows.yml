@@ -25,7 +25,9 @@ jobs:
       - run: rustup toolchain install 1.96.0 --profile minimal
       - name: The sibling repositories it is built with
         run: |
-          python control/scripts/platform-ci-manifest.py control/platform-revisions.json --source node --repository 0xLattice/lattice-node-rs --output revisions.json
+          pin() { python control/scripts/platform-ci-manifest.py "$1" --source "$2" --repository "0xLattice/$3" --output "$4"; }
+          pin control/platform-revisions.json control lattice-rs control.json
+          pin control.json node lattice-node-rs revisions.json
           python control/scripts/platform-bootstrap.py revisions.json --destination sources --report fetched.json
       - run: cargo +1.96.0 build --release --locked
         working-directory: sources/lattice-node-rs

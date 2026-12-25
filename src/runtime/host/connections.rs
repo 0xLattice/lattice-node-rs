@@ -549,6 +549,7 @@ mod tests {
                 id,
                 cid: watched,
                 children: vec![],
+                settled: None,
             });
             rx
         })

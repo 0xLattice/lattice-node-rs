@@ -56,6 +56,46 @@ impl Host {
             Err(e) => error(e),
         })
     }
+    /// The block `from` and its ancestors, newest first, each with a few
+    /// proofs of its work, for a reader that checks a chain's work itself.
+    /// One whose body is no longer kept is read from its header record.
+    fn headers(
+        &self,
+        tree: &lattice_block_tree::ChainTree,
+        path: &[String],
+        q: &BTreeMap<String, String>,
+    ) -> anyhow::Result<Option<Value>> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let from = q
+            .get("from")
+            .filter(|cid| lattice_cashew::canonical_cid(cid).is_ok())
+            .ok_or_else(|| anyhow::anyhow!("missing from"))?;
+        let mut next = tree.contains(from).then_some(from.as_str());
+        let journal = self.storage.journal();
+        let mut headers = vec![];
+        for _ in 0..limit(q, 25, 25)?.max(1) {
+            let Some(cid) = next else { break };
+            let Some(bytes) = journal.header_block_bytes(cid)? else {
+                next = None;
+                break;
+            };
+            let proofs = journal
+                .saved_proofs(path, &[cid.to_owned()], Some(4))?
+                .remove(cid)
+                .unwrap_or_default()
+                .iter()
+                .map(|proof| Ok(STANDARD.encode(proof.serialize()?)))
+                .collect::<Result<Vec<_>, lattice_block_tree::ChildProofFailure>>()?;
+            headers.push(json!({"hash":cid,"block":STANDARD.encode(bytes),"proofs":proofs}));
+            next = tree.parent(cid);
+        }
+        if headers.is_empty() {
+            return Ok(None);
+        }
+        let mut value = json!({"headers":headers});
+        optional(&mut value, "next", next.map(|cid| json!(cid)));
+        Ok(Some(value))
+    }
     fn read_value(
         &self,
         path: &str,
@@ -131,6 +171,7 @@ impl Host {
                 json!({"chain":["Nexus"],"genesisHash":self.genesis,"height":self.chain.tree().height(tip).unwrap_or(0).to_string(),"tipCID":tip,"minRelayFee":self.mining.state().mempool().limits().min_relay_fee.to_string(),"acceptsSubmit":true}),
             ))),
             "/api/chain/genesis" => Ok(Some(json!({"genesisHash":self.genesis}))),
+            "/api/headers" => self.headers(self.chain.tree(), &["Nexus".into()], q),
             "/api/chain/spec" | "/api/fees" => {
                 let Some(block) = block(tip)? else {
                     return Ok(None);
@@ -429,6 +470,7 @@ impl Host {
                 Ok(Some(value))
             }
             "/api/chain/genesis" => Ok(Some(json!({"genesisHash":genesis}))),
+            "/api/headers" => self.headers(tree, path, q),
             route
                 if route.starts_with("/api/transaction/")
                     || route.starts_with("/transactions/") =>

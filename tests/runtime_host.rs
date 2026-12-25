@@ -262,6 +262,19 @@ async fn root_reads_operator_pins_binary_archive_and_credit_survive_restart() {
     assert_eq!(code, 200);
     assert_eq!(page["blocks"].as_array().unwrap().len(), 1);
     assert!(page.get("nextBefore").is_none());
+    let (code, page) = host
+        .handle
+        .request(&format!("/api/headers?from={cid}"), Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(code, 200);
+    let header = &page["headers"][0];
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(header["block"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(lattice_cashew::cid_for_bytes(0x71, &bytes), cid);
+    assert_eq!(header["proofs"], json!([]));
+    assert!(page.get("next").is_none());
     let (code, account) = host
         .handle
         .request("/api/state/account/absent", Value::Null)

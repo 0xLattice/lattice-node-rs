@@ -45,7 +45,7 @@ impl Host {
                 }
                 let mut confirmed = BTreeSet::new();
                 for cid in entered {
-                    for tx in self.transactions(&cid)? {
+                    for tx in self.returned_transactions(&cid)? {
                         confirmed.insert(content_id(&tx)?);
                     }
                 }
@@ -185,7 +185,7 @@ impl Host {
             }
             MiningEffect::ReturnTransactions { left, carried } => {
                 for cid in left {
-                    for tx in self.transactions(&cid)? {
+                    for tx in self.returned_transactions(&cid)? {
                         if !carried.contains(&content_id(&tx)?) {
                             self.receive_transaction(tx, TransactionOrigin::Returned)?;
                         }

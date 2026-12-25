@@ -18,12 +18,14 @@ fn decode_proof(child: &str, root: &str, bytes: &[u8], path: &[String]) -> Optio
     Some(proof)
 }
 impl NodeStore {
+    /// `at_most` bounds the rows of one read: for one block, its proofs.
     /// Typed proof journal reads. Bad rows are omitted and removed while holding
     /// the database lock, so a repaired copy cannot race the cleanup.
     pub fn saved_proofs(
         &self,
         path: &[String],
         children: &[String],
+        at_most: Option<usize>,
     ) -> Result<BTreeMap<String, Vec<ChildBlockProof>>, StoreError> {
         if path.len() < 2 || path_key(path).is_err() {
             return Ok(BTreeMap::new());
@@ -38,7 +40,8 @@ impl NodeStore {
                 .collect::<Vec<_>>()
                 .join(",");
             let sql = format!(
-                "SELECT rowid,child,root,bytes FROM child_proofs WHERE chain=? AND child IN ({marks}) ORDER BY child,root"
+                "SELECT rowid,child,root,bytes FROM child_proofs WHERE chain=? AND child IN ({marks}) ORDER BY child,root{}",
+                at_most.map(|n| format!(" LIMIT {n}")).unwrap_or_default()
             );
             let mut args = vec![chain.clone()];
             args.extend_from_slice(chunk);

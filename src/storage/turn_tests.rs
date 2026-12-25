@@ -185,7 +185,7 @@ fn assert_recovered(
     assert_eq!(
         !storage
             .journal()
-            .saved_proofs(&path, &[content_id(child).unwrap()])
+            .saved_proofs(&path, &[content_id(child).unwrap()], None)
             .unwrap()
             .is_empty(),
         committed
@@ -635,7 +635,7 @@ fn child_event_atomic_fixture(via_index: bool) {
         );
         let proofs = storage
             .journal()
-            .saved_proofs(&path, &[cid0.clone(), cid1.clone()])
+            .saved_proofs(&path, &[cid0.clone(), cid1.clone()], None)
             .unwrap();
         assert_eq!(proofs.len(), if committed { 2 } else { 0 });
         for cid in [&cid0, &cid1] {
@@ -789,7 +789,7 @@ fn one_derived_result_rolls_back_every_verified_grind_on_later_proof_failure() {
         assert_eq!(result.is_err(), fail);
         let saved = storage
             .journal()
-            .saved_proofs(&path, std::slice::from_ref(&beta_cid))
+            .saved_proofs(&path, std::slice::from_ref(&beta_cid), None)
             .unwrap();
         assert_eq!(
             saved.get(&beta_cid).map_or(0, Vec::len),
@@ -981,7 +981,7 @@ fn tick_rolls_back_authenticated_ready_headers_at_every_level() {
             assert_eq!(
                 !storage
                     .journal()
-                    .saved_proofs(&path, std::slice::from_ref(&cid))
+                    .saved_proofs(&path, std::slice::from_ref(&cid), None)
                     .unwrap()
                     .is_empty(),
                 !fail

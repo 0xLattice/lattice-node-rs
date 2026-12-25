@@ -172,7 +172,11 @@ fn drain(core: &mut ChildChainCore, storage: &NodeStorage) -> Vec<usize> {
             let upstream = if job.path().len() > 2 {
                 storage
                     .journal()
-                    .saved_proofs(&job.path()[..job.path().len() - 1], &[job.carrier().into()])
+                    .saved_proofs(
+                        &job.path()[..job.path().len() - 1],
+                        &[job.carrier().into()],
+                        None,
+                    )
                     .unwrap()
                     .remove(job.carrier())
                     .unwrap_or_default()
@@ -276,7 +280,11 @@ fn nested_child_derives_every_upstream_grind_beyond_peer_per_header_cap() {
     let job = jobs.pop().unwrap();
     let mut forged = storage
         .journal()
-        .saved_proofs(&["Nexus".into(), "Alpha".into()], &[job.carrier().into()])
+        .saved_proofs(
+            &["Nexus".into(), "Alpha".into()],
+            &[job.carrier().into()],
+            None,
+        )
         .unwrap()
         .remove(job.carrier())
         .unwrap();

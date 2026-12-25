@@ -76,6 +76,15 @@ impl ConnectionContent {
     pub(crate) fn preserve(&self, header: &BlockHeader) -> Result<(), StoreError> {
         self.preserve_acquired(header, &[], &BTreeMap::new())
     }
+    /// The block itself, which a child of it is connected against.
+    pub(crate) fn preserve_block(&self, cid: &str) -> Result<(), StoreError> {
+        if let Some(volume) = self.snapshot.fetch_volume(cid)? {
+            self.lease
+                .storage
+                .cache_volumes(&self.lease.read_job, &[volume])?;
+        }
+        Ok(())
+    }
     pub(crate) fn preserve_acquired(
         &self,
         header: &BlockHeader,

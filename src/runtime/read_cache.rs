@@ -27,7 +27,7 @@ fn policy(path: &str) -> Option<&'static str> {
         | ["api", "chain", "info" | "spec" | "children" | "endpoints"]
         | [
             "api",
-            "blocks" | "mempool" | "fees" | "peers" | "deposits" | "deposit-state"
+            "blocks" | "headers" | "mempool" | "fees" | "peers" | "deposits" | "deposit-state"
             | "receipt-state",
         ] => Some(STATUS),
         _ => None,

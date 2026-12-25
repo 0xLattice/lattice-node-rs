@@ -99,6 +99,7 @@ fn allowed(path: &str) -> bool {
             | [
                 "api",
                 "blocks"
+                    | "headers"
                     | "mempool"
                     | "fees"
                     | "peers"

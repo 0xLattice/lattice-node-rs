@@ -136,6 +136,24 @@ struct MinedReply {
     id: u64,
     cid: String,
     children: Vec<(String, String)>,
+    /// The answer, when it does not wait for the root block to execute.
+    settled: Option<&'static str>,
+}
+/// Content this node no longer holds, rather than a store it cannot read.
+fn missing_content(error: &anyhow::Error) -> bool {
+    use lattice_cashew::Error::MissingContent;
+    matches!(
+        error.downcast_ref::<lattice_cashew::Error>(),
+        Some(MissingContent(_))
+    ) || matches!(
+        error.downcast_ref::<crate::storage::StoreError>(),
+        Some(crate::storage::StoreError::Content(MissingContent(_)))
+    ) || matches!(
+        error.downcast_ref::<lattice_validation::BlockContentError>(),
+        Some(lattice_validation::BlockContentError::Content(
+            MissingContent(_)
+        ))
+    )
 }
 struct Host {
     acquisitions: mpsc::Receiver<acquire::Request>,
@@ -483,6 +501,13 @@ impl Host {
             i64::MAX,
         )?
         .transactions)
+    }
+    /// Those of a block the chain left; none when its body is no longer held.
+    fn returned_transactions(&self, cid: &str) -> anyhow::Result<Vec<Transaction>> {
+        match self.transactions(cid) {
+            Err(error) if missing_content(&error) => Ok(vec![]),
+            transactions => transactions,
+        }
     }
     fn tip_changed(&mut self) -> anyhow::Result<()> {
         let tip = self
@@ -1006,9 +1031,7 @@ impl Host {
                     }
                     MiningEffect::Mined(id, block) => {
                         let cid = content_id(&block)?;
-                        if let Some(content) = self.submitted_template_content.remove(&id) {
-                            self.queued_template_content.insert(cid.clone(), content);
-                        }
+                        let content = self.submitted_template_content.remove(&id);
                         let header = Volume::new(block.clone())?;
                         let volumes = lattice_cashew::volume::serialize_recursive(&header, &())?;
                         let scope = format!("mined-{cid}");
@@ -1025,21 +1048,41 @@ impl Host {
                             .unwrap()
                             .clone();
                         let storage = self.storage.clone();
+                        // A hash that misses the root's own target may still
+                        // meet a child's: then only the children are weighed.
+                        let mut settled = None;
                         let child_proofs = storage.atomic_fact_turn(|| -> anyhow::Result<_> {
-                            let effects = self.chain.admit_header(&block, &children, now())?;
-                            self.queue.push_back(Work::Chain(effects));
+                            if !block.has_valid_pow() {
+                                settled = Some("childOnly");
+                            } else if self.chain.tree().contains(&cid) {
+                                settled = Some("duplicate");
+                            } else {
+                                match self.chain.admit_header(&block, &children, now()) {
+                                    Ok(effects) => self.queue.push_back(Work::Chain(effects)),
+                                    Err(crate::storage::StoreError::Admission(_)) => {
+                                        settled = Some("invalid")
+                                    }
+                                    Err(error) => return Err(error.into()),
+                                }
+                            }
                             self.mined_children(&block)
                         })?;
+                        if settled.is_none()
+                            && let Some(content) = content
+                        {
+                            self.queued_template_content.insert(cid.clone(), content);
+                        }
                         // Reply is deferred until the queued body import crosses the journal barrier.
                         self.mined_replies.push(MinedReply {
                             id,
                             cid,
                             children: child_proofs,
+                            settled,
                         });
                     }
                     MiningEffect::ReturnTransactions { left, carried } => {
                         for cid in left {
-                            for tx in self.transactions(&cid)? {
+                            for tx in self.returned_transactions(&cid)? {
                                 if !carried.contains(&content_id(&tx)?) {
                                     self.event(MiningEvent::TransactionReceived(
                                         tx,
@@ -1055,7 +1098,13 @@ impl Host {
                 },
             }
         }
-        for MinedReply { id, cid, children } in std::mem::take(&mut self.mined_replies) {
+        for MinedReply {
+            id,
+            cid,
+            children,
+            settled,
+        } in std::mem::take(&mut self.mined_replies)
+        {
             let executed = self.chain.tree().is_executed(&cid);
             // Swift answers held side headers that the body window will not
             // execute. This acknowledges weighing, not a validation verdict.
@@ -1063,13 +1112,21 @@ impl Host {
                 && !self.chain.tree().is_canonical(&cid)
                 && !crate::core::body::fork_children(self.chain.tree()).contains(&cid);
             let accepted = executed || (side && !self.chain.tree().is_excluded_root(&cid));
-            if !accepted && !self.chain.tree().is_excluded_root(&cid) {
+            if settled.is_none() && !accepted && !self.chain.tree().is_excluded_root(&cid) {
                 if self.replies.contains_key(&id) {
-                    self.mined_replies.push(MinedReply { id, cid, children });
+                    self.mined_replies.push(MinedReply {
+                        id,
+                        cid,
+                        children,
+                        settled,
+                    });
                 }
                 continue;
             }
-            let disposition = if self.chain.tree().executed_prefix() == Some(cid.as_str()) {
+            let accepted = accepted && settled.is_none();
+            let disposition = if let Some(settled) = settled {
+                settled
+            } else if self.chain.tree().executed_prefix() == Some(cid.as_str()) {
                 "canonicalized"
             } else if accepted {
                 "acceptedSide"
@@ -1079,10 +1136,11 @@ impl Host {
             let mut durable_children = vec![];
             for (directory, child_cid) in children {
                 let path = vec!["Nexus".into(), directory.clone()];
-                let proofs = self
-                    .storage
-                    .journal()
-                    .saved_proofs(&path, std::slice::from_ref(&child_cid))?;
+                let proofs = self.storage.journal().saved_proofs(
+                    &path,
+                    std::slice::from_ref(&child_cid),
+                    None,
+                )?;
                 if proofs
                     .get(&child_cid)
                     .is_some_and(|ps| ps.iter().any(|p| p.root_cid == cid))

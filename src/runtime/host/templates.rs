@@ -3,9 +3,6 @@ use super::*;
 use crate::runtime::merged_template::{ChildTemplateContext, MergedTemplateBuildOutput};
 use crate::runtime::template::TemplateBuildError;
 
-/// Issued templates on the tip whose content is kept from a sweep.
-const LEASED_TEMPLATES: usize = 16;
-
 pub(super) struct TemplateTask {
     session: acquire::Session,
     job: TemplateJob,
@@ -42,7 +39,8 @@ impl TemplateTask {
                         &self.session.volumes(),
                         &self.session.entries(),
                     )
-                }),
+                })
+                .and_then(|()| self.content.preserve_block(&self.job.tip_cid)),
             Err(_) => Ok(()),
         });
         TemplateCompletion {
@@ -66,7 +64,14 @@ impl Host {
         if !self.mining.state().template_job_pending(&job) {
             return Ok(None);
         }
-        let contexts = self.child_templates(&job.tip_cid)?;
+        // A tip the chain has left may be swept by now: no block builds there.
+        let contexts = match self.child_templates(&job.tip_cid) {
+            Err(error) if missing_content(&error) => {
+                self.event(MiningEvent::TemplateBuilt(Box::new(job), None))?;
+                return Ok(None);
+            }
+            contexts => contexts?,
+        };
         let anchor = self.chain.tree().difficulty_anchor(&job.tip_cid).map(|a| {
             lattice_validation::DifficultyAnchor {
                 block_height: a.block_height,
@@ -138,16 +143,10 @@ impl Host {
             }
             true
         });
-        let mining = self.mining.state();
-        let leased: BTreeSet<_> = mining
-            .templates()
-            .recent()
-            .filter(|work| work.tip_cid == mining.tip_cid())
-            .take(LEASED_TEMPLATES)
-            .map(|work| work.work_id.as_str())
-            .collect();
+        // Kept from a sweep for as long as the work may be submitted.
+        let templates = self.mining.state().templates();
         self.template_content
-            .retain(|id, _| leased.contains(id.as_str()));
+            .retain(|id, _| templates.template(id).is_some());
         // Fetch cancellation has its own network/lease cleanup; do not consume
         // those IDs before it runs at the top of the actor iteration.
         for id in closed {
@@ -623,3 +622,5 @@ mod lifetime_tests;
 #[cfg(test)]
 #[path = "templates/acquisition_tests.rs"]
 mod acquisition_tests;
+#[cfg(test)]
+mod answer_tests;

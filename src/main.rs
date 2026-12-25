@@ -145,7 +145,7 @@ fn relay_fee_default() -> u64 {
     1
 }
 fn overlay_default() -> SocketAddr {
-    "127.0.0.1:7447".parse().unwrap()
+    "0.0.0.0:4001".parse().unwrap()
 }
 fn rpc_default() -> SocketAddr {
     "127.0.0.1:8080".parse().unwrap()

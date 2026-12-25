@@ -243,21 +243,19 @@ claims, rebalances and clears. Regenerate with
 balance authentication and full-width fee-weight products. This finite corpus
 is not all malformed transaction inputs or a proof of policy/signature admission.
 
-`core::work` implements bounded external work issuance, refreshing issuance order,
-preserving a live work ID, exact expiry/removal, nonce substitution and search
-threshold checks, including the zero-target rule. These tests are invariants,
-not Swift differential evidence by themselves. The later mining reducer corpus
-covers request reissue fencing; the runnable root host now composes template
-assembly, actual preflight and durable pool mutation execution.
+`core::work` keeps the 512 latest issued templates. Work never expires: a miner
+may submit it long after the tip moved, and an unknown work ID was either never
+issued here or dropped by the 512 after it.
 
-`core::mining::MiningState` now ports transaction origins, pending-slot bounds,
-tip epochs, reissue limits, confirmation/reorg return, policy rechecks, ordered
-durable/reply/job effects, template coalescing and build completion, and submitted
-nonce handling. Its 314-turn actual Swift corpus compares every emitted effect
-and pool/pending/template state, including stale verdicts across A→B→A. Pending
-slot counts currently scan the bounded admission map instead of Swift's cached
-counters. Reproduce with `tools/generate-reducer-vectors.py` against the same full
-pinned Swift cache; do not run while another oracle modifies that cache.
+`core::mining::MiningState` ports Swift 7.0.1's reducer: transaction origins,
+pending-slot bounds, confirmation and reorg return, ordered durable/reply/job
+effects, template coalescing, and submitted nonces. An admission is judged once,
+on the tip it was issued for; a verdict that comes back after the tip moved is
+applied without its balances and the transaction is then rechecked. Rechecks
+skip policies and signatures, and jobs someone waits for run first. A template
+is answered whatever moved while it was built. 614 recorded mining turns and 720
+pool operations of the Swift node are replayed; regenerate them with
+`tools/generate-reducer-vectors.py <swift checkout>`, which modifies that checkout.
 
 `DurableMiningCore` clones a turn, stores complete transaction boundaries and
 live pins, applies one atomic local-pool journal delta, then releases removed
@@ -268,9 +266,8 @@ individual row writes/fail-stop. Startup hydrates local rows (seconds converted
 back to milliseconds), reconciles volatile roots, and reissues preflight jobs
 for the matching level. A row is never treated as a saved validity verdict.
 
-The root preflight executor requires matching current tip/epoch, exact executed
-graph prefix and transaction identity, then consumes validation's private,
-content-bound preflight result. `RootPreflightCompletion` has private fields;
+The root preflight executor consumes validation's private, content-bound
+result for the job it was issued. `PreflightCompletion` has private fields;
 ready balances cannot be replaced. The raw pure reducer's Preflighted event is a
 trusted shell input, not a public consensus fact constructor. Signed debit and
 premine integration covers successful authentication, stale completion fencing,
@@ -295,7 +292,8 @@ Accepted root bodies import private execution capabilities; refusals come only
 from actual composed validation against the graph's executed parent. Missing
 content remains retryable and forces a new peer fetch even if the root boundary
 was cached. Root tip moves derive confirmed/returned transactions from executed
-ancestry and trigger actual epoch-fenced pool preflight. Transaction RPC decodes
+ancestry and trigger rechecks of the pool.
+Transaction RPC decodes
 the content-bound body with canonical decimal-string wide integers; references
 alone are rejected. Template work passes through normal header/body admission
 before its API reply, with no public verified-fact bypass.
@@ -393,11 +391,10 @@ suppression, child-book retention, remembered-peer priority, fallback and isolat
 
 ### Asynchronous root and child transaction preflight
 
-Root and child transaction preflight capture their executed-tip/epoch authority on the
-actor and executes on a shared pool of at most four blocking workers (also capped by available
-parallelism). The private-input task alone produces the authenticated completion;
-the actor rechecks its epoch and immutable context before durable pool admission.
-Queued old-epoch jobs are removed, including A-to-B-to-A changes. When workers are
+Root and child transaction preflight capture the executed tip they are judged on
+and run on a shared pool of at most four blocking workers (also capped by available
+parallelism). The private-input task alone produces the authenticated completion,
+matched to its job by ID. When workers are
 full, preflight effects remain in the existing reducer work queue while other
 queued effects, commands and transport events continue. This adds no unbounded
 `spawn_blocking` backlog and no duplicate prepared-task queue. Pending transaction
@@ -416,25 +413,18 @@ preemptive; existing transaction-size/policy-gas limits apply, and shutdown can
 leave a bounded number of workers finishing. WAL history can grow while a read
 snapshot lives; no additional absolute WAL-byte or wall-clock bound is claimed.
 
-`tests/mining_store.rs` runs a sealed prepared task on another thread after an
-A-to-B-to-A tip change and verifies that its completion cannot admit a transaction.
+`tests/mining_store.rs` runs a sealed prepared task on another thread.
 The worker test saturates the pool while the single-thread runtime continues,
 then verifies cancellation retains ownership until the workers actually exit.
 VolumeBroker's real WAL test deletes old content and inserts new content on a
 concurrent writer: the old snapshot retains only its original view, and a fresh
 snapshot sees the deletion. Existing real host and daemon mining/restart tests
-also pass. Child tasks additionally capture the parent's executed state and
-revision. A same-child-epoch completion whose parent revision changed requeues
-its original job against a fresh basis, preserving the pending admission instead
-of stranding it. `tests/child_preflight.rs` verifies this with real executed
-parent/child graphs, an intervening header-only parent update, and detached
-validation; it also rejects an A-to-B-to-A child epoch completion. Root and child
+also pass. Child tasks additionally capture the parent's executed state. Root and child
 jobs share one capacity limit; queued execution work drains before either kind
 starts, and stale child jobs are pruned before preparation. This ports the
 preflight worker boundary from pinned Swift `NodeRuntime.swift` and
 `NodeRuntime+API.swift`'s mining-job queue. Merged `/mining/templates` assembly
-now shares this pool and fences every hosted-level basis before policy refusals
-or work issuance; see `docs/MERGED_TEMPLATES.md` for bounded retries, cancellation
+now shares this pool; see `docs/MERGED_TEMPLATES.md` for cancellation
 and actor tests. Root body transitions also use this shared pool, with execution
 jobs prioritized over queued mining jobs and live atomic admission after worker
 validation; see `docs/RUNTIME.md`. The `/child-blocks/build` authoring route now requests a template through that
@@ -558,7 +548,8 @@ bound or a replacement for durable content-retention ownership.
 
 Prepared child candidates retain a separate exact-state classification alongside
 their ordinary read scope. Delayed execution adopts those classified roots even
-after the originating template expires; read-scope reconciliation then releases
+after the originating template is dropped;
+read-scope reconciliation then releases
 both temporary owners. Body/spec roots are not promoted as state. The regression
 also reopens Tip/None stores with All retention and verifies migration to chain
 ownership precedes old-scope cleanup. These delayed candidate cases exercise the

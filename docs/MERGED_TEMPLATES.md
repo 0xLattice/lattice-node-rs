@@ -43,19 +43,17 @@ Adding children must preserve every other block commitment; rebuilding a
 selected pool uses numeric transaction indices, never Merkle lexical order.
 Status and work share `merged_template_digest`, including all child act-on tips,
 best header tips and pools in Swift's depth-then-joined-path order, even when a
-candidate waits or is omitted. Completion still requires epoch fencing.
+candidate waits or is omitted.
 Daemon configuration, scheduling and end-to-end child mining must be validated
 at their integration boundary before claiming complete hosted-child support.
 
 The `/mining/templates` actor path runs assembly in the same bounded blocking
 pool as root/child transaction preflight (at most four workers, capped by available
-parallelism). Execution effects drain first. The actor captures all hosted-level
-revisions, executed/header tips, mining epochs/pool versions and template-relevant
-configuration CIDs; workers read a committed WAL snapshot and cannot mutate facts.
-Completion compares the entire basis before applying *any* policy refusals or
-issuing work. A child-only change reissues the original request, preserving
-coalesced waiters and their existing bounded retry counts. Exhaustion answers
-`ContextChanged`; stale errors do not become current `BuildFailed` responses.
+parallelism). Execution effects drain first. Workers read a committed WAL snapshot
+and cannot mutate facts. The answer is given whatever moved meanwhile: a miner
+learns of newer work from `GET /mining/events`. A chain with a backlog of
+bodies to execute is not mined; when the root has one, the answer is 503
+`executing`. A plan's `exclude` names chains the miner leaves out.
 Runtime ingress caps all waiting template callers (including coalesced requests)
 at the configured limit and returns busy before inserting an excess waiter.
 The pure reducer retains the pinned Swift trace, whose coalescing branch does not
@@ -64,29 +62,26 @@ skipped before snapshot creation. A running blocking job keeps its snapshot and
 storage lease until it exits even when its requester disconnects.
 
 The actor still selects child contexts and reads their headers synchronously.
-`/child-blocks/build` uses the same template request, worker pool, whole-host
-fence, retry and cancellation path. Its reply extracts the selected child and
+`/child-blocks/build` uses the same template request, worker pool and
+cancellation path. Its reply extracts the selected child and
 stores the same candidate content as before; this confers no admission authority.
 Candidate storage still runs on the actor, so this is not a fully asynchronous
 runtime. Actor tests cover successful child construction, abandoned requests,
 continued command handling while assembly is held, and refusal of an old child
 candidate after unhosting. Each snapshot uses the same page-cache target as
 transaction preflight; template ownership lasts longer, as described below. Unit tests exercise the actual single-thread host while a completed
-assembly worker is held: status and child-hosting requests proceed, a changed
-child basis discards the old result, and both waiting callers receive rebuilt
-work. Reducer tests cover retry exhaustion and late completion generations;
+assembly worker is held: status and child-hosting requests proceed;
 additional actor tests check queued/running cancellation, coalesced ingress
 saturation, and a stale policy-refusal map naming a live transaction CID without
 removing it from the current pool before retry.
 
 ## Issued-work content lifetime
 
-Whole-host fences do not replace content ownership: under state retention `none`,
-a pre-weighed side fork can execute without changing the template basis and let
-go of state the issued candidate still references. Assembly therefore preserves
+Under state retention `none`, a pre-weighed side fork can execute and let go of
+state the issued candidate still references. Assembly therefore preserves
 available state and content boundaries on its blocking worker. The completion's
-lease moves into the bounded work book's corresponding work ID and is released
-on expiry or eviction. A valid nonce submission transfers shared ownership
+lease moves into the bounded work book's corresponding work ID; the 16 latest
+templates keep theirs. A valid nonce submission transfers shared ownership
 through the queued mining effect and queued root connection until its new WAL
 snapshot has captured those inputs. HTTP cancellation does not cancel an
 already accepted mining effect or release its content early.

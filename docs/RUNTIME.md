@@ -14,17 +14,14 @@ Run `cargo run --locked --bin lattice-node -- --config node.json`:
 ```json
 {
   "directory": "data",
-  "identityKey": "identity.key",
-  "genesisCid": "<verified root genesis CID>",
-  "bootstrapFiles": ["genesis-volumes.json"],
-  "listen": "127.0.0.1:7447",
-  "rpc": "127.0.0.1:8080",
-  "seeds": [],
-  "allowedOrigins": [],
-  "state": "all",
-  "blockBodies": "all"
+  "identityKey": "identity.key"
 }
 ```
+
+That runs the public Nexus chain: its genesis and seeds are built in, the
+overlay listens on port 4001 and the RPC on 127.0.0.1:8080. `"seeds": []` means
+no peers, and `LATTICE_FORBID_DEFAULT_PEERS=1` refuses to start on the built-in
+ones. Another chain names its `genesisCid` and `bootstrapFiles`.
 
 Paths are relative to the configuration file. A bootstrap file is an array of
 Cashew `SerializedVolume` JSON objects (`root`, `entries` mapping CIDs to byte
@@ -76,6 +73,8 @@ cookie intact. SIGINT and SIGTERM stop the HTTP listener and host.
   the configuration file. Operator POST paths are relative to the process.
   Configuration files are limited to 4 MiB each and arrays to 256 entries.
   Desired hosting is reapplied at startup, not implicitly persisted by the node.
+- `POST /stop`: stops the node as a signal would; answers 202 first.
+- `GET /mining/events`: server-sent events, one when newer work is worth fetching.
 - `POST /mining/templates`: `{ "recipients": [] }` or the supported root
   recipient/minimum-work plan. The search target is separate from the block's
   scheduled target.

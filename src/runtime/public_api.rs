@@ -7,14 +7,13 @@ use super::{
 use axum::{
     Router,
     body::Body,
-    extract::{ConnectInfo, Request, State},
+    extract::{Request, State},
     http::{HeaderValue, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::any,
 };
 use serde_json::Value;
 use std::{
-    net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -85,6 +84,7 @@ fn allowed(path: &str) -> bool {
         p.as_slice(),
         ["health"]
             | ["transactions", _]
+            | ["volumes"]
             | ["volumes", _]
             | ["accounts", _]
             | ["api", "block", _]
@@ -109,11 +109,7 @@ fn allowed(path: &str) -> bool {
             ]
     )
 }
-async fn dispatch(
-    State(state): State<PublicState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    mut request: Request,
-) -> Response {
+async fn dispatch(State(state): State<PublicState>, mut request: Request) -> Response {
     // Normalize exactly the same empty-component aliases used by classification.
     let path = format!(
         "/{}",
@@ -149,28 +145,11 @@ async fn dispatch(
         }
     } else {
         let class = RouteClass::classify(request.method().as_str(), &path);
-        // IPv6 clients share a /64 budget. IPv4 is keyed without source port.
-        let client = match peer.ip() {
-            std::net::IpAddr::V4(ip) => ip.to_string(),
-            std::net::IpAddr::V6(ip) => {
-                ip.to_ipv4_mapped()
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| {
-                        format!(
-                            "{:x}:{:x}:{:x}:{:x}/64",
-                            ip.segments()[0],
-                            ip.segments()[1],
-                            ip.segments()[2],
-                            ip.segments()[3]
-                        )
-                    })
-            }
-        };
-        let admitted = state.limiter.lock().unwrap().admit(
-            &client,
-            class,
-            state.start.elapsed().as_secs_f64(),
-        );
+        let admitted = state
+            .limiter
+            .lock()
+            .unwrap()
+            .admit(class, state.start.elapsed().as_secs_f64());
         if !admitted {
             StatusCode::TOO_MANY_REQUESTS.into_response()
         } else if !(state.submit && path == "/transactions" && request.method() == Method::POST)
@@ -299,31 +278,8 @@ async fn public_volume(state: &PublicState, cid: &str, query: Option<&str>) -> R
     let Ok(_permit) = state.slots.try_acquire() else {
         return busy();
     };
-    if let Some(query) = query {
-        if form_urlencoded::parse(query.as_bytes())
-            .find(|(key, _)| key == "chainPath")
-            .is_some_and(|(_, path)| path.split('/').any(str::is_empty))
-        {
-            return StatusCode::NOT_FOUND.into_response();
-        }
-        let scope = tokio::time::timeout(
-            Duration::from_secs(30),
-            state
-                .backend
-                .request(format!("/status?{query}"), serde_json::json!({})),
-        )
-        .await;
-        match scope {
-            Ok(Ok((200, _))) => {}
-            Ok(Ok((code, value))) => {
-                return api::bounded_json(
-                    StatusCode::from_u16(code).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
-                    &value,
-                    4 << 20,
-                );
-            }
-            _ => return busy(),
-        }
+    if let Some(refusal) = super::volume_batch::refusal(&state.backend, query).await {
+        return refusal;
     }
     let answer =
         match tokio::time::timeout(Duration::from_secs(30), state.backend.volume(cid.into())).await

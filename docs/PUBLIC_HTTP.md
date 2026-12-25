@@ -22,18 +22,14 @@ by default. Public `/api/chain/info` reports this listener setting in
 `acceptsSubmit`, including scoped child reads, rather than the private operator
 backend's admission capability.
 
-`publicReadRates` optionally overrides `general`, `expensive`, `listener`, and
-`submit` rates in requests/second (defaults 25, 1, 200, 10). Zero disables that
-ceiling. General/expensive banks hold 2/10 seconds; listener/submit banks hold
-1/2 seconds, with at least one token. Expensive and submit requests share the
-client's expensive bank; submits use a separate listener bank. Client rejection
-never spends the listener bank. Client storage has Swift's derived ceiling and
-fully-refilled eviction rule; overflow clients fall back to the listener bank.
+`publicReadRates` optionally overrides `listener` and `submit`, the ceilings in
+requests/second for all reads and for all submissions (defaults 200 and 10; zero
+lifts one). They hold one and two seconds of traffic. Neither is per client, and
+`/health` spends none. Nonfinite and negative rates are configuration errors.
 
-Identity comes from the socket IP, never forwarding headers or source ports.
-IPv6 clients share a /64 budget (Swift's public listener binds IPv4 only).
-Nonfinite, negative, and overflowing rates are configuration errors; this avoids
-Swift's out-of-range integer conversion trap.
+`GET /volumes?cids=a,b,...` answers up to 32 Volumes this node holds, within
+4 MiB, each as `u16 root length | root | u32 archive length | archive`. One it
+does not hold is left out, and is read by its own CID.
 
 Root health bypasses every bucket and coalesces backend loads into a three-second
 cache whose age starts when loading completes. A cancelled HTTP waiter does not
@@ -55,14 +51,8 @@ The server-side health failure TTL described above still bounds retries.
 
 ## Validation
 
-`tools/public-rate-swift-vectors.py` extracts the unchanged rate configuration,
-route classifier and limiter from pinned Swift node source, supplies deterministic
-clocks, and records 4,760 observations. `tests/public_rate.rs` compares admission,
-route class and tracked-client count, including disabled/tiny rates, source
-churn, duplicate separators, submit/read separation and backwards clock samples.
-The generator verifies the source against the pinned Git object; provenance is
-stored alongside the corpus. This is finite differential coverage, not a formal
-proof of the listener.
+`tests/public_rate.rs` covers the two budgets and `tests/public_api.rs` the
+listener.
 
 `tests/public_api.rs` uses real TCP HTTP to check operator route isolation,
 CORS, forwarding-header non-authority, shared health loading, opt-in submit and

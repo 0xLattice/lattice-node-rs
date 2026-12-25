@@ -23,6 +23,7 @@ pub mod public_fetch;
 pub mod peer_memory;
 
 mod read_cache;
+mod volume_batch;
 
 pub mod metrics;
 

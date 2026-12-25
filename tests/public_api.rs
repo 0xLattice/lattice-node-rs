@@ -64,20 +64,15 @@ async fn public_allowlist_cors_budgets_and_coalesced_health() {
     let app = public_api::router(
         backend.clone(),
         RateLimits {
-            general: 0.,
-            expensive: 0.,
             listener: 0.01,
             submit: 0.,
         },
     )
     .unwrap();
     let server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .await
-        .unwrap()
+        axum::serve(listener, app.into_make_service())
+            .await
+            .unwrap()
     });
     let first = call(
         address,
@@ -139,20 +134,15 @@ async fn public_allowlist_cors_budgets_and_coalesced_health() {
     let app = public_api::router(
         backend.clone(),
         RateLimits {
-            general: 0.,
-            expensive: 0.,
             listener: 0.,
             submit: 0.,
         },
     )
     .unwrap();
     let server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .await
-        .unwrap()
+        axum::serve(listener, app.into_make_service())
+            .await
+            .unwrap()
     });
     let before = backend.0.load(Ordering::SeqCst);
     for (method, path) in [
@@ -192,8 +182,6 @@ async fn opt_in_submit_has_separate_budget_and_keeps_operator_routes_closed() {
     let app = public_api::router_with_submit(
         backend.clone(),
         RateLimits {
-            general: 0.,
-            expensive: 0.,
             listener: 0.001,
             submit: 0.001,
         },
@@ -201,12 +189,9 @@ async fn opt_in_submit_has_separate_budget_and_keeps_operator_routes_closed() {
     )
     .unwrap();
     let server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .await
-        .unwrap()
+        axum::serve(listener, app.into_make_service())
+            .await
+            .unwrap()
     });
     let preflight = call(
         address,
@@ -271,8 +256,6 @@ async fn volumes_validate_canonical_cid_and_scope_before_content_and_disabled_is
         let app = public_api::router_with_fetches(
             backend.clone(),
             RateLimits {
-                general: 0.,
-                expensive: 0.,
                 listener: 0.,
                 submit: 0.,
             },
@@ -281,12 +264,9 @@ async fn volumes_validate_canonical_cid_and_scope_before_content_and_disabled_is
         )
         .unwrap();
         let server = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .await
-            .unwrap()
+            axum::serve(listener, app.into_make_service())
+                .await
+                .unwrap()
         });
         let before = backend.local.load(Ordering::SeqCst);
         for (path, code) in [
@@ -345,8 +325,6 @@ async fn cache_headers_follow_content_identity_and_submit_capability_follows_lis
         let app = public_api::router_with_submit(
             Arc::new(CacheReads),
             RateLimits {
-                general: 0.,
-                expensive: 0.,
                 listener: 0.,
                 submit: 0.,
             },
@@ -354,12 +332,9 @@ async fn cache_headers_follow_content_identity_and_submit_capability_follows_lis
         )
         .unwrap();
         let server = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .await
-            .unwrap()
+            axum::serve(listener, app.into_make_service())
+                .await
+                .unwrap()
         });
         let cid = "bafyreif7ge4xll3xcp2yvp44e4pbqhjdtex6fzufmwdhxe2gqcols4e47i";
         // Inclusion in a canonical chain can change while transaction bytes do
@@ -466,12 +441,9 @@ async fn both_health_listeners_bypass_actor_and_ordinary_rpc_capacity() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .await
-            .unwrap()
+            axum::serve(listener, app.into_make_service())
+                .await
+                .unwrap()
         });
         for (method, path, code) in [
             ("GET", "/health", 200),

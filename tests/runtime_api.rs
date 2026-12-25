@@ -242,5 +242,105 @@ async fn query_routes_binary_archives_and_distinct_pin_limits() {
             .await
             .starts_with("HTTP/1.1 503")
     );
+    let me = call(addr, &request("GET", "/whoami", &auth, "")).await;
+    assert!(me.ends_with(r#"{"name":"cookie","role":"admin"}"#), "{me}");
+    assert!(
+        call(addr, &request("GET", "/whoami", "", ""))
+            .await
+            .starts_with("HTTP/1.1 401")
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn many_volumes_come_in_one_answer_with_what_is_missing_left_out() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let cid = |name: &str| lattice_cashew::cid_for_bytes(0x55, name.as_bytes());
+    struct Held(std::collections::BTreeMap<String, Vec<u8>>);
+    impl RpcBackend for Held {
+        fn request(&self, route: String, _body: Value) -> RpcFuture {
+            Box::pin(async move {
+                Ok(if route == "/status?chainPath=Nexus" {
+                    (200, json!({}))
+                } else {
+                    (404, json!({"error":"unknown chain"}))
+                })
+            })
+        }
+        fn volume(&self, cid: String) -> api::VolumeFuture {
+            let found = self.0.get(&cid).cloned();
+            Box::pin(async move { Ok(found) })
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join(".cookie");
+    let cookie = Arc::new(Cookie::create(&path, BTreeSet::new()).unwrap());
+    let auth = format!(
+        "Authorization: Basic {}\r\n",
+        STANDARD.encode(std::fs::read(&path).unwrap())
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let held = Held(
+        [
+            (cid("a"), b"first".to_vec()),
+            (cid("b"), b"second".to_vec()),
+            (cid("large"), vec![b'x'; 4 << 20]),
+        ]
+        .into(),
+    );
+    let task = tokio::spawn(async move {
+        axum::serve(listener, api::router(Arc::new(held), cookie))
+            .await
+            .unwrap()
+    });
+    let ask = async |query: String| {
+        call(
+            addr,
+            &request("GET", &format!("/volumes?{query}"), &auth, ""),
+        )
+        .await
+    };
+    let record = |name: &str, archive: &str| {
+        let root = cid(name);
+        [
+            &(root.len() as u16).to_be_bytes()[..],
+            root.as_bytes(),
+            &(archive.len() as u32).to_be_bytes(),
+            archive.as_bytes(),
+        ]
+        .concat()
+    };
+    let both = [record("b", "second"), record("a", "first")].concat();
+    let both = String::from_utf8(both).unwrap();
+
+    // In the order asked for, once each.
+    let answer = ask(format!("cids={},{},{}", cid("b"), cid("a"), cid("b"))).await;
+    assert!(answer.contains("application/vnd.lattice.volumes"));
+    assert!(answer.contains("immutable"));
+    assert!(answer.ends_with(&format!("\r\n\r\n{both}")));
+    // One not held is left out, and may be held later.
+    let query = format!("cids={},{},{}", cid("b"), cid("none"), cid("a"));
+    let answer = ask(format!("{query}&chainPath=Nexus")).await;
+    assert!(!answer.contains("immutable"));
+    assert!(answer.ends_with(&format!("\r\n\r\n{both}")));
+    // The first that does not fit ends the answer.
+    let answer = ask(format!("cids={},{},{}", cid("b"), cid("large"), cid("a"))).await;
+    let first = String::from_utf8(record("b", "second")).unwrap();
+    assert!(!answer.contains("immutable"));
+    assert!(answer.ends_with(&format!("\r\n\r\n{first}")));
+
+    let many: Vec<_> = (0..33).map(|n| cid(&n.to_string())).collect();
+    for (query, code) in [
+        (String::new(), 400),
+        ("cids=".into(), 400),
+        (format!("cids={},bad", cid("a")), 400),
+        (format!("cids={}", many.join(",")), 400),
+        (format!("cids={}", many[1..].join(",")), 200),
+        (format!("cids={}&chainPath=Nexus/Unknown", cid("a")), 404),
+    ] {
+        let answer = ask(query).await;
+        assert!(answer.starts_with(&format!("HTTP/1.1 {code}")), "{answer}");
+    }
     task.abort();
 }

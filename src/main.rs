@@ -433,14 +433,11 @@ async fn main() -> anyhow::Result<()> {
     let (public_stop, public_stopped) = tokio::sync::oneshot::channel::<()>();
     let mut public_server = tokio::spawn(async move {
         if let Some(listener) = public_listener {
-            axum::serve(
-                listener,
-                public_app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(async {
-                let _ = public_stopped.await;
-            })
-            .await
+            axum::serve(listener, public_app.into_make_service())
+                .with_graceful_shutdown(async {
+                    let _ = public_stopped.await;
+                })
+                .await
         } else {
             let _ = public_stopped.await;
             Ok(())

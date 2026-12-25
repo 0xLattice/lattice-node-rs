@@ -140,7 +140,7 @@ pub fn router(backend: Arc<dyn RpcBackend>, cookie: Arc<Cookie>) -> Router {
         slots: Arc::new(Semaphore::new(64)),
     })
 }
-fn error(status: StatusCode, message: &str) -> Response {
+pub(super) fn error(status: StatusCode, message: &str) -> Response {
     (status, axum::Json(json!({"error":{"message":message}}))).into_response()
 }
 async fn dispatch(State(state): State<ApiState>, request: Request) -> Response {
@@ -218,6 +218,10 @@ async fn authorized(state: &ApiState, request: Request) -> Response {
             .keep_alive(KeepAlive::new().text("keepalive"))
             .into_response();
     }
+    // Who the caller is, so a client offers only what its credential may do.
+    if path == "/whoami" && method == Method::GET {
+        return axum::Json(json!({"name":"cookie","role":"admin"})).into_response();
+    }
     if path == "/stop" {
         if method != Method::POST {
             return error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
@@ -257,7 +261,7 @@ pub(super) async fn serve_with_submit(
             Method::GET
         }
         path if path.starts_with("/fetch/") => Method::GET,
-        path if path.starts_with("/volumes/") => Method::GET,
+        path if path == "/volumes" || path.starts_with("/volumes/") => Method::GET,
         "/sweep" | "/child-blocks" | "/child-blocks/build" => Method::POST,
         "/child-blocks/commitment" => Method::GET,
         "/pins" if method == Method::POST => Method::POST,
@@ -273,6 +277,7 @@ pub(super) async fn serve_with_submit(
     }
     if request.uri().query().is_some()
         && !(path == "/status"
+            || path == "/volumes"
             || path == "/child-blocks/commitment"
             || path.starts_with("/api/")
             || path.starts_with("/accounts/")
@@ -305,6 +310,13 @@ pub(super) async fn serve_with_submit(
                 "metrics snapshot unavailable",
             ),
         };
+    }
+    if path == "/volumes" {
+        let mut response = super::volume_batch::serve(backend, request.uri().query()).await;
+        if method == Method::HEAD {
+            *response.body_mut() = Body::empty();
+        }
+        return response;
     }
     if let Some(cid) = path.strip_prefix("/volumes/") {
         if lattice_cashew::canonical_cid(cid).is_err() {

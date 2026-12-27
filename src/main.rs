@@ -207,6 +207,14 @@ impl RpcBackend for Backend {
         let handle = self.0.clone();
         Box::pin(async move { handle.volume(&cid).await })
     }
+    fn volumes(
+        &self,
+        cids: Vec<String>,
+        maximum: usize,
+    ) -> lattice_node::runtime::api::VolumesFuture {
+        let handle = self.0.clone();
+        Box::pin(async move { handle.volumes(cids, maximum).await })
+    }
 
     fn request(&self, route: String, body: Value) -> RpcFuture {
         let handle = self.0.clone();

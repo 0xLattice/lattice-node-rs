@@ -23,6 +23,8 @@ use std::{
 use tokio::sync::Semaphore;
 pub type RpcFuture = Pin<Box<dyn Future<Output = anyhow::Result<(u16, Value)>> + Send>>;
 pub type VolumeFuture = Pin<Box<dyn Future<Output = anyhow::Result<Option<Vec<u8>>>> + Send>>;
+/// See `RpcBackend::volumes`.
+pub type VolumesFuture = Pin<Box<dyn Future<Output = anyhow::Result<Vec<Option<Vec<u8>>>>> + Send>>;
 pub trait RpcBackend: Send + Sync + 'static {
     fn request(&self, route: String, body: Value) -> RpcFuture;
     /// Independent published read; never falls back to the runtime request queue.
@@ -51,6 +53,11 @@ pub trait RpcBackend: Send + Sync + 'static {
     }
     fn volume(&self, _cid: String) -> VolumeFuture {
         Box::pin(async { Ok(None) })
+    }
+    /// The archives of these held Volumes, in order, None for one not held;
+    /// it ends at the first that takes them past `maximum` bytes.
+    fn volumes(&self, cids: Vec<String>, _maximum: usize) -> VolumesFuture {
+        Box::pin(async move { Ok(vec![None; cids.len()]) })
     }
 }
 /// Secret intentionally has no Debug/Serialize implementation.

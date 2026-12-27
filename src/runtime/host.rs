@@ -33,6 +33,7 @@ use crate::{
     },
     storage::NodeStorage,
 };
+use anyhow::Context as _;
 use lattice_cashew::{Header, SerializedVolume, Volume};
 use lattice_primitives::{Block, Transaction, UInt256, content_id};
 use serde_json::{Value, json};
@@ -56,7 +57,12 @@ pub struct HostConfig {
 pub struct HostHandle {
     health: health::PublishedHealth,
     commands: mpsc::Sender<Command>,
+    /// Not kept open by a handle: a stopped node lets its folder go.
+    storage: std::sync::Weak<NodeStorage>,
+    client_reads: Arc<tokio::sync::Semaphore>,
 }
+/// Client reads of content at a time, each a thread hashing what it read.
+const CLIENT_READS: usize = 2;
 pub struct RunningHost {
     pub handle: HostHandle,
     pub overlay_addr: SocketAddr,
@@ -70,7 +76,6 @@ enum Command {
     #[cfg(test)]
     Inspect(HostInspection),
     Request(String, Value, oneshot::Sender<(u16, Value)>),
-    Volume(String, oneshot::Sender<Option<Vec<u8>>>),
     Shutdown,
 }
 impl HostHandle {
@@ -85,9 +90,44 @@ impl HostHandle {
         Ok(tokio::time::timeout(std::time::Duration::from_secs(60), rx).await??)
     }
     pub async fn volume(&self, cid: &str) -> anyhow::Result<Option<Vec<u8>>> {
-        let (tx, rx) = oneshot::channel();
-        self.commands.send(Command::Volume(cid.into(), tx)).await?;
-        Ok(tokio::time::timeout(std::time::Duration::from_secs(30), rx).await??)
+        Ok(self
+            .volumes(vec![cid.into()], usize::MAX)
+            .await?
+            .pop()
+            .flatten())
+    }
+    /// The archives of these Volumes, in order, None for one not held; fewer
+    /// than asked for once one is too large, or takes them past `maximum`.
+    /// Read off the host's loop.
+    pub async fn volumes(
+        &self,
+        cids: Vec<String>,
+        maximum: usize,
+    ) -> anyhow::Result<Vec<Option<Vec<u8>>>> {
+        let permit = self.client_reads.clone().acquire_owned().await?;
+        let storage = self.storage.upgrade().context("node stopped")?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let reads = storage.client_reads()?;
+            let mut archives = Vec::new();
+            let mut size = 0usize;
+            for cid in cids {
+                let Some(volume) = reads.fetch_volume(&cid)? else {
+                    archives.push(None);
+                    continue;
+                };
+                let Some(archive) = operator::archive(volume) else {
+                    break;
+                };
+                size = size.saturating_add(archive.len());
+                if size > maximum {
+                    break;
+                }
+                archives.push(Some(archive));
+            }
+            Ok(archives)
+        })
+        .await?
     }
     pub async fn shutdown(&self) {
         let _ = self.commands.send(Command::Shutdown).await;
@@ -449,9 +489,15 @@ async fn start_inner(
         return Err(error);
     }
     host.publish_health();
+    let handle = HostHandle {
+        health,
+        commands,
+        storage: Arc::downgrade(&host.storage),
+        client_reads: Arc::new(tokio::sync::Semaphore::new(CLIENT_READS)),
+    };
     let task = tokio::spawn(host.run(input));
     Ok(RunningHost {
-        handle: HostHandle { commands, health },
+        handle,
         overlay_addr,
         websocket_addr,
         public_key,
@@ -611,7 +657,7 @@ impl Host {
                     }
                 }
              },
-             command=input.recv()=>match command {#[cfg(test)] Some(Command::Inspect(inspect))=>inspect.into_inner().unwrap()(&mut self),Some(Command::Request(route,body,reply))=>{self.api(route,body,reply)?},Some(Command::Volume(cid,reply))=>{let _=reply.send(self.storage.fetch_volume(&cid).and_then(operator::archive));},Some(Command::Shutdown)|None=>{let _=self.ledger.save();self.network.stop().await;return Ok(())}},
+             command=input.recv()=>match command {#[cfg(test)] Some(Command::Inspect(inspect))=>inspect.into_inner().unwrap()(&mut self),Some(Command::Request(route,body,reply))=>{self.api(route,body,reply)?},Some(Command::Shutdown)|None=>{let _=self.ledger.save();self.network.stop().await;return Ok(())}},
              event=self.network.next()=>match event?{Some(event)=>self.network_event(event).await?,None=>return Err(anyhow::anyhow!("Ivy stopped"))},
              _=timer.tick()=>{if self.last_ledger_save.elapsed()>=std::time::Duration::from_secs(30){let _=self.ledger.save();self.last_ledger_save=std::time::Instant::now();}self.network.tick().await?;self.tick_fact_turn()?;}
             }

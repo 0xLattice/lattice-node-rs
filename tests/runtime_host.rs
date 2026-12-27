@@ -338,6 +338,12 @@ async fn root_reads_operator_pins_binary_archive_and_credit_survive_restart() {
     assert_eq!(pins["pins"], json!([root]));
     let archive = host.handle.volume(&root).await.unwrap().unwrap();
     let volume = ivy_core::Volume::decode(&archive, &root, 1).unwrap();
+    let missing = lattice_cashew::cid_for_bytes(0x55, b"not held");
+    let asked = vec![missing, root.clone(), root.clone()];
+    assert_eq!(
+        host.handle.volumes(asked, archive.len()).await.unwrap(),
+        [None, Some(archive.clone())]
+    );
     assert_eq!(volume.entries[0].data, bytes);
     let peer = hex::encode(
         ed25519_dalek::SigningKey::from_bytes(&[59; 32])

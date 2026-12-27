@@ -267,8 +267,8 @@ async fn many_volumes_come_in_one_answer_with_what_is_missing_left_out() {
                 })
             })
         }
-        fn volume(&self, cid: String) -> api::VolumeFuture {
-            let found = self.0.get(&cid).cloned();
+        fn volumes(&self, cids: Vec<String>, _maximum: usize) -> api::VolumesFuture {
+            let found = cids.iter().map(|cid| self.0.get(cid).cloned()).collect();
             Box::pin(async move { Ok(found) })
         }
     }

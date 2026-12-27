@@ -77,6 +77,13 @@ impl NodeStorage {
     pub fn fetch_volume(&self, root: &str) -> Option<SerializedVolume> {
         self.broker.fetch_volume_local(root)
     }
+    /// Reads for clients, on a connection of their own: neither the node's
+    /// reads nor its writes wait for them.
+    pub(crate) fn client_reads(
+        &self,
+    ) -> Result<lattice_volume_broker::DiskReadSnapshot, StoreError> {
+        Ok(self.broker.read_snapshot()?)
+    }
     pub fn retained_roots(&self) -> Result<Roots, StoreError> {
         Ok(self.broker.retained_roots(&self.scope)?)
     }

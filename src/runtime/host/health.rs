@@ -276,6 +276,8 @@ mod tests {
         let handle = HostHandle {
             commands,
             health: published.clone(),
+            storage: Default::default(),
+            client_reads: Arc::new(tokio::sync::Semaphore::new(1)),
         };
         assert_eq!(
             handle.health("/health?chainPath=Nexus%2FAlpha"),

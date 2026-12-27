@@ -69,17 +69,22 @@ pub(super) async fn serve(backend: &Arc<dyn RpcBackend>, query: Option<&str>) ->
     if let Some(refusal) = refusal(backend, query).await {
         return refusal;
     }
-    let mut body = Vec::new();
-    let mut complete = true;
     let mut seen = BTreeSet::new();
-    for root in roots.into_iter().filter(|root| seen.insert(*root)) {
-        let archive = match tokio::time::timeout(WAIT, backend.volume(root.into())).await {
-            Ok(Ok(Some(archive))) => archive,
-            Ok(Ok(None)) => {
-                complete = false;
-                continue;
-            }
-            _ => return unavailable(),
+    let roots: Vec<String> = roots
+        .into_iter()
+        .filter(|root| seen.insert(*root))
+        .map(str::to_owned)
+        .collect();
+    let read = backend.volumes(roots.clone(), MAXIMUM_BYTES);
+    let Ok(Ok(archives)) = tokio::time::timeout(WAIT, read).await else {
+        return unavailable();
+    };
+    let mut complete = archives.len() == roots.len();
+    let mut body = Vec::new();
+    for (root, archive) in roots.iter().zip(archives) {
+        let Some(archive) = archive else {
+            complete = false;
+            continue;
         };
         if body.len() + 6 + root.len() + archive.len() > MAXIMUM_BYTES {
             complete = false;

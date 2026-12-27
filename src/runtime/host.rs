@@ -233,7 +233,7 @@ struct Host {
     mined_replies: Vec<MinedReply>,
     transient: Vec<String>,
     connection_pins: BTreeMap<String, Vec<String>>,
-    completed_connection_content: Vec<crate::storage::ConnectionContent>,
+    completed_connection_content: Vec<crate::storage::ContentLease>,
     active_connections: BTreeSet<String>,
     needs_fetch: BTreeSet<String>,
     executed_children: BTreeSet<String>,

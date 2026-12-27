@@ -27,6 +27,8 @@ pub(crate) struct ContentLease {
 struct Unwritten {
     volumes: BTreeMap<String, SerializedVolume>,
     jobs: BTreeMap<String, BTreeSet<String>>,
+    /// Those the store itself supplied, whole.
+    stored: BTreeSet<String>,
     bytes: usize,
 }
 impl Unwritten {
@@ -51,11 +53,16 @@ impl Unwritten {
         Ok(())
     }
     fn write(&mut self, storage: &NodeStorage) -> Result<(), StoreError> {
-        let Self { volumes, jobs, .. } = std::mem::take(self);
+        let Self {
+            volumes,
+            jobs,
+            stored,
+            ..
+        } = std::mem::take(self);
         if volumes.is_empty() {
             return Ok(());
         }
-        storage.cache_batch(&volumes.into_values().collect::<Vec<_>>(), &jobs)
+        storage.cache_batch(&volumes.into_values().collect::<Vec<_>>(), &jobs, &stored)
     }
 }
 struct Sources<'a> {
@@ -192,7 +199,10 @@ impl ConnectionContent {
             };
             db.execute("UPDATE frontier SET done=1 WHERE root=?1", [&root])?;
             let volume = match self.snapshot.fetch_volume(&root)? {
-                Some(volume) => Some(volume),
+                Some(volume) => {
+                    unwritten.stored.insert(root.clone());
+                    Some(volume)
+                }
                 None => match owned.binary_search_by(|v| v.root.cmp(&root)) {
                     Ok(index) => Some(owned[index].clone()),
                     Err(_) => match self.snapshot.fetch_covering_volume(&root)? {
@@ -261,6 +271,7 @@ impl ConnectionContent {
             };
             for volume in &mut volumes {
                 if let Some(existing) = self.snapshot.fetch_volume(&volume.root)? {
+                    unwritten.stored.insert(volume.root.clone());
                     *volume = existing;
                 } else if let Ok(at) = source
                     .volumes
@@ -500,6 +511,44 @@ mod tests {
             lattice_cashew::Header::new(lattice_cashew::MerkleDictionary::default()).unwrap();
         block.children = lattice_cashew::Header::new(BTreeMap::new()).unwrap();
         block
+    }
+    #[test]
+    fn kept_content_that_was_damaged_is_repaired_by_a_block_that_fetches_it() {
+        let rows: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../lattice-rs/crates/lattice-validation/tests/genesis-swift.json"
+        ))
+        .unwrap();
+        let entries: BTreeMap<String, Vec<u8>> =
+            serde_json::from_value(rows[0]["entries"].clone()).unwrap();
+        let header = BlockHeader::from_cid(rows[0]["cid"].as_str().unwrap()).unwrap();
+        let genesis =
+            lattice_validation::validate_root_genesis(&header, &entries, i64::MAX).unwrap();
+        let volumes = serialize_recursive(genesis.header(), &()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(NodeStorage::open(dir.path(), "genesis", "chain").unwrap());
+        let kept = volumes.iter().map(|v| v.root.clone()).collect();
+        storage
+            .broker
+            .store_retained(&volumes, &BTreeMap::from([("chain".into(), kept)]))
+            .unwrap();
+        let root = &genesis.header().0.raw_cid;
+        Connection::open(dir.path().join("volumes.db"))
+            .unwrap()
+            .execute("UPDATE cas_data SET data=x'00' WHERE cid=?1", [root])
+            .unwrap();
+        assert!(storage.fetch_volume(root).is_none());
+        let content = ConnectionContent::new(
+            storage.preflight_snapshot().unwrap(),
+            storage.clone(),
+            "worker",
+            vec![],
+        );
+        // The block refers to it; a peer supplied it.
+        content
+            .preserve_acquired(genesis.header(), &volumes, &entries)
+            .unwrap();
+        drop(content);
+        assert!(storage.fetch_volume(root).is_some());
     }
     #[test]
     fn state_members_without_boundary_manifests_are_restored_and_adopted_per_level() {

@@ -9,7 +9,8 @@ use lattice_block_tree::{
 pub(super) struct ConnectionTask {
     task: RootConnectionTask,
     session: acquire::Session,
-    /// The leases that hold its body.
+    /// The leases that hold its body: the run's, once it gets to the block. A
+    /// run that fails stops the host, and the next start releases them.
     pins: Vec<String>,
 }
 /// Blocks each built on the one before, connected in one job. A block reads
@@ -23,7 +24,7 @@ pub(super) struct ConnectionRun {
 }
 pub(super) struct ConnectionRunCompletion {
     done: Vec<RootConnectionCompletion>,
-    content: crate::storage::ConnectionContent,
+    content: crate::storage::ContentLease,
     not_run: Vec<ConnectionTask>,
 }
 /// What the earlier blocks of a run produced.
@@ -74,7 +75,7 @@ impl ConnectionRun {
         self.content.write_gathered()?;
         Ok(ConnectionRunCompletion {
             done,
-            content: self.content,
+            content: self.content.into_lease(),
             not_run: blocks.collect(),
         })
     }
@@ -859,7 +860,7 @@ mod tests {
                 .unwrap();
             ConnectionRunCompletion {
                 done: vec![verdict],
-                content,
+                content: content.into_lease(),
                 not_run: vec![],
             }
         })

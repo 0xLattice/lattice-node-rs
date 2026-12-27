@@ -221,17 +221,20 @@ impl NodeStorage {
         )?;
         Ok(())
     }
-    /// Volumes of several jobs, in one commit.
+    /// Volumes of several jobs, in one commit. Those `stored` were read from
+    /// here; any other is written even if it is kept, as its copy may be damaged.
     pub(crate) fn cache_batch(
         &self,
         volumes: &[SerializedVolume],
         jobs: &BTreeMap<String, Roots>,
+        stored: &Roots,
     ) -> Result<(), StoreError> {
         let _turn = self.turn.lock().unwrap();
         let mut new: Roots = volumes.iter().map(|v| v.root.clone()).collect();
         if self.retention == RetentionPolicy::default() {
             // Nothing leaves that scope: what it holds needs no lease.
-            new = self.broker.not_retained(&self.scope, &new)?;
+            let unkept = self.broker.not_retained(&self.scope, stored)?;
+            new.retain(|root| !stored.contains(root) || unkept.contains(root));
         }
         let volumes: Vec<_> = volumes
             .iter()

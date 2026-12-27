@@ -11,7 +11,7 @@ pub(super) struct Completion {
     path: Vec<String>,
     cid: String,
     done: crate::core::levels::ChildExecutionCompletion,
-    content: crate::storage::ConnectionContent,
+    content: crate::storage::ContentLease,
 }
 impl Task {
     pub(super) fn run(self) -> Result<Completion, crate::storage::StoreError> {
@@ -34,7 +34,7 @@ impl Task {
             path: self.path,
             cid: self.cid,
             done,
-            content: self.content,
+            content: self.content.into_lease(),
         })
     }
 }

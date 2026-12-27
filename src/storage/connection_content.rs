@@ -59,6 +59,7 @@ impl Unwritten {
 }
 struct Sources<'a> {
     snapshot: &'a DiskReadSnapshot,
+    /// In the order of their roots.
     volumes: &'a [SerializedVolume],
     entries: BTreeMap<&'a str, &'a [u8]>,
     failure: Mutex<Option<lattice_volume_broker::Error>>,
@@ -242,9 +243,11 @@ impl ConnectionContent {
             for volume in &mut volumes {
                 if let Some(existing) = self.snapshot.fetch_volume(&volume.root)? {
                     *volume = existing;
-                } else if let Some(existing) = source.volumes.iter().find(|v| v.root == volume.root)
+                } else if let Ok(at) = source
+                    .volumes
+                    .binary_search_by(|v| v.root.cmp(&volume.root))
                 {
-                    *volume = existing.clone();
+                    *volume = source.volumes[at].clone();
                 }
             }
             let children = node.children(source);

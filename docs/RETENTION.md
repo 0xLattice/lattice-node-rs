@@ -69,7 +69,8 @@ remains outstanding.
 ## What a block waits for
 
 Blocks whose bodies are here are connected in runs of up to 32, each built on
-the one before, in one job and one turn. The waits below are for the run, not
+the one before, in one job and one turn. A run that has worked for a second
+ends early. The waits below are for the run, not
 for each block of it: its content, then its facts, then its effects.
 
 Two commits wait for the disk: the block's content with what retains it, then

@@ -43,22 +43,27 @@ impl lattice_cashew::ContentSource for RunSource<'_> {
     }
 }
 impl ConnectionRun {
+    /// A run that has worked this long ends too: its verdicts are worth more
+    /// than fewer waits, and admitting it holds up everything else.
+    const WORK: std::time::Duration = std::time::Duration::from_secs(1);
     pub(super) fn run(self) -> Result<ConnectionRunCompletion, crate::storage::StoreError> {
+        let began = std::time::Instant::now();
         let mut blocks = self.0.into_iter();
         let (mut done, mut produced) = (vec![], Produced::default());
         while let Some(block) = blocks.next() {
             let completion = block.run(&produced)?;
-            let accepted = completion.verdict.accepted_header();
-            if let Some(header) = accepted
-                && blocks.len() > 0
-            {
+            let next = completion
+                .verdict
+                .accepted_header()
+                .filter(|_| blocks.len() > 0 && began.elapsed() < Self::WORK);
+            let ended = next.is_none();
+            if let Some(header) = next {
                 let volumes = lattice_cashew::volume::serialize_recursive(header, &())?;
                 for volume in &volumes {
                     produced.entries.extend(volume.entries.clone());
                 }
                 produced.volumes.extend(volumes);
             }
-            let ended = accepted.is_none();
             done.push(completion);
             if ended {
                 break;
@@ -451,104 +456,6 @@ mod tests {
             assert!(host.chain.tree().is_executed(&cid))
         })
         .await;
-        running.handle.shutdown().await;
-        running.task.await.unwrap().unwrap();
-    }
-    /// Four blocks whose bodies are all here, the third with a state its
-    /// execution does not give: the first two are executed, and stay so.
-    #[tokio::test(flavor = "current_thread")]
-    async fn blocks_before_an_invalid_one_are_executed_and_recovered() {
-        let (author_dir, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let author = start(config(author_dir.path())).await.unwrap();
-        let mut blocks = vec![];
-        for _ in 0..4 {
-            let (template, block) = block(&author.handle).await;
-            let (_, mined) = author
-                .handle
-                .request(
-                    "/mining/work",
-                    json!({"workID":template["workID"],"nonce":block.nonce}),
-                )
-                .await
-                .unwrap();
-            assert_eq!(mined["accepted"], true, "{mined}");
-            blocks.push(block);
-        }
-        author.handle.shutdown().await;
-        author.task.await.unwrap().unwrap();
-        fn mine(block: &mut Block) {
-            block.nonce = (0..100000)
-                .find(|nonce| {
-                    block.nonce = *nonce;
-                    block.has_valid_pow()
-                })
-                .unwrap();
-        }
-        let wrong = lattice_cashew::cid_for_bytes(0x71, b"not the state");
-        blocks[2].post_state = Volume(Header::from_cid(&wrong).unwrap());
-        mine(&mut blocks[2]);
-        blocks[3].parent = Some(Volume(
-            Header::from_cid(&content_id(&blocks[2]).unwrap()).unwrap(),
-        ));
-        blocks[3].prev_state = blocks[2].post_state.clone();
-        mine(&mut blocks[3]);
-        let cids: Vec<_> = blocks.iter().map(|b| content_id(b).unwrap()).collect();
-
-        let running = start(config(dir.path())).await.unwrap();
-        inspect(&running.handle, move |host| {
-            for block in &blocks {
-                let volumes = lattice_cashew::volume::serialize_recursive(
-                    &Volume::new(block.clone()).unwrap(),
-                    &(),
-                )
-                .unwrap();
-                let cid = content_id(block).unwrap();
-                host.storage.cache_volumes(&cid, &volumes).unwrap();
-                host.connection_pins
-                    .entry(cid.clone())
-                    .or_default()
-                    .push(cid);
-                let effects = host
-                    .chain
-                    .admit_header(block, block.children.node.as_deref().unwrap(), now())
-                    .unwrap();
-                assert!(effects.bodies.len() <= 1);
-            }
-            // The first last, so that all are ready when it is.
-            for block in blocks.iter().rev() {
-                let effects = host.chain.body_arrived(&content_id(block).unwrap(), now());
-                host.queue.push_back(Work::Chain(effects));
-            }
-        })
-        .await;
-        let (first, second, bad) = (cids[0].clone(), cids[1].clone(), cids[2].clone());
-        timeout(Duration::from_secs(10), async {
-            while !inspect(&running.handle, {
-                let bad = bad.clone();
-                move |host| host.chain.tree().is_excluded_root(&bad)
-            })
-            .await
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        running.handle.shutdown().await;
-        running.task.await.unwrap().unwrap();
-        let mut restart = config(dir.path());
-        restart.bootstrap_volumes.clear();
-        let running = start(restart).await.unwrap();
-        inspect(&running.handle, move |host| {
-            let tree = host.chain.tree();
-            assert!(tree.is_executed(&first) && tree.is_executed(&second));
-            assert_eq!(tree.executed_prefix(), Some(second.as_str()));
-            assert!(!tree.is_executed(&bad) && !tree.is_executed(&cids[3]));
-        })
-        .await;
-        // It mines on the last valid one, whose state it can read.
-        let (_, next) = block(&running.handle).await;
-        assert_eq!(next.height, 3);
         running.handle.shutdown().await;
         running.task.await.unwrap().unwrap();
     }
@@ -977,3 +884,6 @@ mod tests {
 #[cfg(test)]
 #[path = "connections_acquisition_tests.rs"]
 mod acquisition_tests;
+#[cfg(test)]
+#[path = "connections_run_tests.rs"]
+mod run_tests;

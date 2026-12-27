@@ -68,15 +68,8 @@ impl Cookie {
         OsRng.fill_bytes(&mut bytes);
         let token = hex::encode(bytes);
         let temp = path.with_extension(format!("tmp-{}", &token[..16]));
-        let mut options = std::fs::OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
         let result = (|| {
-            let mut file = options.open(&temp)?;
+            let mut file = crate::private_file::create(&temp)?;
             file.write_all(format!("__cookie__:{token}").as_bytes())?;
             file.sync_all()?;
             std::fs::rename(&temp, path)

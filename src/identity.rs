@@ -25,15 +25,8 @@ pub(crate) fn load_or_create(path: &Path) -> anyhow::Result<SigningKey> {
                 std::fs::create_dir_all(parent)?;
             }
             let key = SigningKey::generate(&mut rand_core::OsRng);
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-            }
             // Never replace an existing identity, including a competing creator.
-            let mut file = options.open(path)?;
+            let mut file = lattice_node::private_file::create(path)?;
             file.write_all(hex::encode(key.to_bytes()).as_bytes())?;
             file.sync_all()?;
             return Ok(key);
@@ -50,8 +43,8 @@ pub(crate) fn load_or_create(path: &Path) -> anyhow::Result<SigningKey> {
             "identity permissions must not grant group or other access"
         );
     }
-    // Windows ACL validation is not implemented. The regular-file and byte
-    // bounds below apply there, but are not a claim of private ACL enforcement.
+    // On Windows one made here is private; the access of one put here by
+    // hand is not checked.
     ensure!(
         metadata.len() <= MAX_KEY_FILE,
         "identity exceeds size limit"

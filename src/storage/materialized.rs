@@ -228,11 +228,28 @@ impl NodeStorage {
         jobs: &BTreeMap<String, Roots>,
     ) -> Result<(), StoreError> {
         let _turn = self.turn.lock().unwrap();
-        let scopes = jobs
+        let mut new: Roots = volumes.iter().map(|v| v.root.clone()).collect();
+        if self.retention == RetentionPolicy::default() {
+            // Nothing leaves that scope: what it holds needs no lease.
+            new = self.broker.not_retained(&self.scope, &new)?;
+        }
+        let volumes: Vec<_> = volumes
             .iter()
-            .map(|(job, roots)| (format!("{}:fetch:{job}", self.scope), roots.clone()))
+            .filter(|v| new.contains(&v.root))
+            .cloned()
             .collect();
-        Ok(self.broker.store_leased(volumes, &scopes)?)
+        let scopes: BTreeMap<_, Roots> = jobs
+            .iter()
+            .map(|(job, roots)| {
+                let roots = roots.intersection(&new).cloned().collect();
+                (format!("{}:fetch:{job}", self.scope), roots)
+            })
+            .filter(|(_, roots): &(_, Roots)| !roots.is_empty())
+            .collect();
+        if scopes.is_empty() {
+            return Ok(());
+        }
+        Ok(self.broker.store_leased(&volumes, &scopes)?)
     }
     /// Startup discards incomplete job leases. Durable journal and local-pool
     /// scopes own their content independently, so crash debris grants no facts.

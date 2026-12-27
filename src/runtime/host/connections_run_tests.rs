@@ -193,7 +193,7 @@ async fn a_run_whose_blocks_were_given_up_meanwhile_leaves_nothing_stuck() {
                 }
             }
             let run = host.prepare_connection(jobs.unwrap()).unwrap().unwrap();
-            assert_eq!(run.0.len(), 4);
+            assert_eq!(run.blocks.len(), 4);
             host.preflights.spawn(move || {
                 let done = run.run();
                 gate.recv().unwrap();

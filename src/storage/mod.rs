@@ -79,6 +79,9 @@ impl NodeStore {
             return Err(StoreError::Corrupt("WAL unavailable".into()));
         }
         db.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
+        // Its pages change again and again, and are copied from the log once a
+        // checkpoint: fewer than at SQLite's 1,000 pages, as in the Swift node.
+        db.query_row("PRAGMA wal_autocheckpoint=10000", [], |_| Ok(()))?;
         lattice_volume_broker::limit_log(&db)?;
         Ok(Self {
             db: turn::GatedConnection::new(db),

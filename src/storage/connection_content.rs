@@ -18,6 +18,7 @@ pub(crate) struct ContentLease {
     state_jobs: Mutex<BTreeSet<String>>,
     read_job: String,
     original_jobs: Vec<String>,
+    unwritten: Mutex<Unwritten>,
     storage: Arc<NodeStorage>,
 }
 /// What a preservation has yet to write: written together, as each commit
@@ -100,6 +101,7 @@ impl ConnectionContent {
                 state_jobs: Mutex::new(BTreeSet::new()),
                 read_job: format!("connection-read-{cid}"),
                 original_jobs,
+                unwritten: Mutex::default(),
                 storage,
             },
         }
@@ -107,9 +109,9 @@ impl ConnectionContent {
     pub(crate) fn into_lease(self) -> ContentLease {
         self.lease
     }
-    /// Hands back the pins of a body that was not connected.
-    pub(crate) fn into_pins(mut self) -> Vec<String> {
-        std::mem::take(&mut self.lease.original_jobs)
+    /// Takes over the pins of a body it was given.
+    pub(crate) fn own(&mut self, jobs: Vec<String>) {
+        self.lease.original_jobs.extend(jobs);
     }
     pub(crate) fn snapshot(&self) -> &DiskReadSnapshot {
         &self.snapshot
@@ -128,6 +130,23 @@ impl ConnectionContent {
         Ok(())
     }
     pub(crate) fn preserve_acquired(
+        &self,
+        header: &BlockHeader,
+        acquired: &[SerializedVolume],
+        reads: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<(), StoreError> {
+        self.gather(header, acquired, reads)?;
+        self.write_gathered()
+    }
+    /// Leases all that was gathered, in one write.
+    pub(crate) fn write_gathered(&self) -> Result<(), StoreError> {
+        self.lease
+            .unwritten
+            .lock()
+            .unwrap()
+            .write(&self.lease.storage)
+    }
+    pub(crate) fn gather(
         &self,
         header: &BlockHeader,
         acquired: &[SerializedVolume],
@@ -155,7 +174,7 @@ impl ConnectionContent {
             .record_serving_bundle(&header.raw_cid, &source);
         let db = Connection::open("")?;
         db.execute_batch("PRAGMA temp_store=FILE; PRAGMA cache_size=-1024; PRAGMA journal_mode=OFF; CREATE TABLE frontier(root TEXT PRIMARY KEY,done INTEGER NOT NULL DEFAULT 0); CREATE INDEX ready ON frontier(done,root); CREATE TABLE states(state TEXT,root TEXT,header BLOB,done INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(state,root)); CREATE INDEX state_ready ON states(state,done,root);")?;
-        let mut unwritten = Unwritten::default();
+        let mut unwritten = self.lease.unwritten.lock().unwrap();
         if let Some(block) = header.node.as_deref() {
             self.preserve_state(&db, &source, &block.post_state, &mut unwritten)?;
         }
@@ -203,7 +222,7 @@ impl ConnectionContent {
             }
             unwritten.add(&self.lease.storage, &self.lease.read_job, [volume])?;
         }
-        unwritten.write(&self.lease.storage)
+        Ok(())
     }
     fn preserve_state(
         &self,

@@ -36,7 +36,7 @@ async fn root_execution_lazily_acquires_body_and_dependencies_over_authenticated
     let target = empty.clone();
     let task = inspect(&local.handle, move |host| {
         let mut task = prepare(host, &candidate);
-        task.0[0].content = crate::storage::ConnectionContent::new(
+        task.content = crate::storage::ConnectionContent::new(
             target.preflight_snapshot().unwrap(),
             target,
             "remote-root",
@@ -53,7 +53,7 @@ async fn root_execution_lazily_acquires_body_and_dependencies_over_authenticated
     .unwrap()
     .unwrap()
     .unwrap();
-    assert!(done.done[0].verdict.accepted_header().is_some());
+    assert!(done.done[0].accepted_header().is_some());
     empty.sweep().unwrap();
     assert!(empty.fetch_volume(&cid).is_some());
     inspect(&local.handle, move |host| {

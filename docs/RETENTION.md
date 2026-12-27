@@ -65,3 +65,11 @@ performance parity claim. The six-mode matrix covers root execution. Additional 
 hosted-child signed transfers, gossip, sweep and bootstrap-free restart with
 `tip/none` state and `none` bodies. A broader child reorganization/crash matrix
 remains outstanding.
+
+## What a block waits for
+
+Two commits wait for the disk: the block's content with what retains it, then
+its facts. Leases (`…:fetch:…` scopes, which a start throws away) are written in
+order and do not wait; the content's commit makes those before it durable too.
+A disk that refuses a write or a checkpoint of the content store ends the node:
+what it then holds is not known.

@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@v4
         with: {path: node, persist-credentials: false}
       - uses: actions/checkout@v4
-        with: {repository: 0xLattice/lattice-rs, ref: parity, path: control, persist-credentials: false}
+        with: {repository: 0xLattice/lattice-rs, path: control, persist-credentials: false}
       - run: rustup toolchain install 1.96.0 --profile minimal
       - name: The sibling repositories it is built with
         run: |
@@ -38,7 +38,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download 0.2.0 -R 0xLattice/lattice-miner -p '*windows-amd64.tar.gz'
+          gh release download 0.2.1 -R 0xLattice/lattice-miner -p '*windows-amd64.tar.gz'
           mkdir miner && tar -xzf lattice-miner-gpu-*.tar.gz -C miner --strip-components 2
       - run: python node/tools/test-mainnet.py sources/lattice-node-rs/target/release/lattice-node.exe miner
       - uses: actions/upload-artifact@v4

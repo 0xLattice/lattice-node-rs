@@ -60,6 +60,8 @@ jobs:
       - uses: actions/checkout@v4
         with: {repository: 0xLattice/lattice-miner, ref: windows-native, path: setup, persist-credentials: false}
       - run: python setup/deploy/windows/test-mine.py miner bin
+        # As a person starts it: what Git Bash starts may ignore Ctrl-C.
+        shell: pwsh
 
   # A version tag releases the programs checked above.
   publish:

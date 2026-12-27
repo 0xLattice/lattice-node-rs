@@ -287,6 +287,23 @@ impl NodeStorage {
         self.copy_connection_state(state, &target)?;
         self.copy_state_scope(&scopes.prepared(state, block_cid, path), &target)
     }
+    /// The roots `promote_connection_state` takes over.
+    pub(super) fn connection_state(
+        &self,
+        state: &str,
+        block_cid: &str,
+        path: &[String],
+    ) -> Result<BTreeSet<String>, StoreError> {
+        let scopes = self.retention_scopes();
+        let mut roots = self
+            .broker
+            .retained_roots(&scopes.prepared(state, block_cid, path))?;
+        let prefix = format!("{}:fetch:connection-state:{state}:", scopes.chain);
+        for scope in self.broker.retained_scopes(&prefix)? {
+            roots.extend(self.broker.retained_roots(&scope)?);
+        }
+        Ok(roots)
+    }
     /// Preserve a prepared child candidate as read content only. This does not
     /// advance execution state or grant admission authority.
     pub(crate) fn retain_prepared_state(

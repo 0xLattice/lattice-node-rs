@@ -212,7 +212,7 @@ impl NodeStorage {
     pub fn cache_volumes(&self, job: &str, volumes: &[SerializedVolume]) -> Result<(), StoreError> {
         let _turn = self.turn.lock().unwrap();
         let roots = volumes.iter().map(|v| v.root.clone()).collect();
-        self.broker.store_retained(
+        self.broker.store_leased(
             volumes,
             &BTreeMap::from([(format!("{}:fetch:{job}", self.scope), roots)]),
         )?;
@@ -229,7 +229,7 @@ impl NodeStorage {
             .iter()
             .map(|(job, roots)| (format!("{}:fetch:{job}", self.scope), roots.clone()))
             .collect();
-        Ok(self.broker.store_retained(volumes, &scopes)?)
+        Ok(self.broker.store_leased(volumes, &scopes)?)
     }
     /// Startup discards incomplete job leases. Durable journal and local-pool
     /// scopes own their content independently, so crash debris grants no facts.
@@ -238,7 +238,7 @@ impl NodeStorage {
         let scopes = self
             .broker
             .retained_scopes(&format!("{}:fetch:", self.scope))?;
-        self.broker.release_scopes(&scopes)?;
+        self.broker.release_leases(&scopes)?;
         Ok(())
     }
     pub fn release_cached_volumes(&self, job: &str) -> Result<(), StoreError> {
@@ -253,7 +253,7 @@ impl NodeStorage {
             .into_iter()
             .map(|job| format!("{}:fetch:{job}", self.scope))
             .collect();
-        self.broker.release_scopes(&scopes)?;
+        self.broker.release_leases(&scopes)?;
         Ok(())
     }
     pub fn serving_volume(&self, root: &str) -> Result<Option<SerializedVolume>, StoreError> {
@@ -572,14 +572,18 @@ impl NodeStorage {
     ) -> Result<(), StoreError> {
         use lattice_primitives::content_id;
         let _turn = self.turn.lock().unwrap();
-        self.promote_connection_state(
-            &block.post_state.raw_cid,
-            &lattice_primitives::content_id(block)?,
-            &level.path,
-        )?;
-        if self.retention == RetentionPolicy::default()
-            || (level.path.len() == 1 && block.height == 0)
-        {
+        if self.retention == RetentionPolicy::default() {
+            // Everything is kept in one scope: one write takes it all over.
+            let mut roots =
+                self.connection_state(&block.post_state.raw_cid, &content_id(block)?, &level.path)?;
+            self.retained_again(&self.scope, &roots);
+            roots.extend(volumes.iter().map(|v| v.root.clone()));
+            self.broker
+                .store_retained(volumes, &BTreeMap::from([(self.scope.clone(), roots)]))?;
+            return self.store.stage_node_facts(&[level], log_id);
+        }
+        self.promote_connection_state(&block.post_state.raw_cid, &content_id(block)?, &level.path)?;
+        if level.path.len() == 1 && block.height == 0 {
             return self.persist_materialized_batch(&[level], volumes, log_id);
         }
         let _turn = self.turn.lock().unwrap();

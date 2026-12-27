@@ -24,7 +24,12 @@ jobs:
       - uses: actions/checkout@v4
         with: {path: node, persist-credentials: false}
       - uses: actions/checkout@v4
-        with: {repository: 0xLattice/lattice-rs, path: control, persist-credentials: false}
+        with:
+          repository: 0xLattice/lattice-rs
+          # A change across repositories is pinned on its branch first.
+          ref: ${{ github.ref_name == 'parity' && 'parity' || '' }}
+          path: control
+          persist-credentials: false
       - run: rustup toolchain install 1.96.0 --profile minimal
       - name: The sibling repositories it is built with
         run: |

@@ -80,7 +80,8 @@ removing it from the current pool before retry.
 Under state retention `none`, a pre-weighed side fork can execute and let go of
 state the issued candidate still references. Assembly therefore preserves
 available state and content boundaries on its blocking worker. The completion's
-lease moves into the bounded work book's corresponding work ID; every work in the book keeps its own. A valid nonce submission transfers shared ownership
+lease moves into the bounded work book's corresponding work ID; every
+work in the book keeps its own. A valid nonce submission transfers shared ownership
 through the queued mining effect and queued root connection until its new WAL
 snapshot has captured those inputs. HTTP cancellation does not cancel an
 already accepted mining effect or release its content early.

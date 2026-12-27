@@ -79,6 +79,8 @@ impl Cookie {
             let mut file = crate::private_file::create(&temp)?;
             file.write_all(format!("__cookie__:{token}").as_bytes())?;
             file.sync_all()?;
+            // Windows moves no file that is open to its maker alone.
+            drop(file);
             std::fs::rename(&temp, path)
         })();
         if result.is_err() {

@@ -3,6 +3,8 @@ use lattice_block_tree::{
     ChainTree, ConnectJob, CrossChainEvidenceRequirement, fork_choice_prefers_block,
 };
 use std::collections::{BTreeMap, BTreeSet};
+/// Blocks connected in one job, whose writes wait for the disk together.
+pub const CONNECT_BATCH: usize = 32;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Parked {
     pub not_before: i64,
@@ -12,7 +14,8 @@ pub struct Parked {
 pub struct BodyPipeline {
     pub requested: BTreeSet<String>,
     pub arrived: BTreeSet<String>,
-    pub connecting: Option<String>,
+    /// The run being connected, in parent order.
+    pub connecting: Vec<String>,
     pub parked: BTreeMap<String, Parked>,
     pub awaiting_parent: BTreeMap<String, CrossChainEvidenceRequirement>,
     /// Requested bodies woken while their fetch ran: one that then ends
@@ -23,7 +26,8 @@ pub struct BodyPipeline {
 pub enum BodyEffect {
     Fetch(String),
     Cancel(String),
-    Connect(ConnectJob),
+    /// Blocks each built on the one before.
+    Connect(Vec<ConnectJob>),
 }
 fn by_weight(tree: &ChainTree, mut hashes: Vec<String>) -> Vec<String> {
     hashes.sort_by(|a, b| {
@@ -127,7 +131,7 @@ impl BodyPipeline {
         next.len() == 2
             && next.iter().all(|cid| {
                 !self.parked.contains_key(cid)
-                    && (self.connecting.as_ref() == Some(cid)
+                    && (self.connecting.contains(cid)
                         || self.arrived.contains(cid) && !self.awaiting_parent.contains_key(cid))
             })
     }
@@ -179,9 +183,7 @@ impl BodyPipeline {
     /// body is no longer requested, so it is asked for again after the wait.
     pub fn park_unavailable(&mut self, cid: &str, now: i64, base: i64, cap: i64) {
         self.requested.remove(cid);
-        if self.connecting.as_deref() == Some(cid) {
-            self.connecting = None
-        }
+        self.connecting.retain(|c| c != cid);
         self.arrived.remove(cid);
         let attempts = self
             .parked
@@ -203,19 +205,52 @@ impl BodyPipeline {
         }
     }
     pub fn await_parent(&mut self, cid: String, requirement: CrossChainEvidenceRequirement) {
-        if self.connecting.as_deref() == Some(&cid) {
-            self.connecting = None
-        }
+        self.connecting.retain(|c| *c != cid);
         self.awaiting_parent.insert(cid, requirement);
     }
     pub fn completed(&mut self, cid: &str) {
-        if self.connecting.as_deref() == Some(cid) {
-            self.connecting = None
-        }
+        self.connecting.retain(|c| c != cid);
         self.arrived.remove(cid);
         self.awaiting_parent.remove(cid);
     }
-    pub fn schedule(&mut self, tree: &ChainTree, count: usize, now: i64) -> Vec<BodyEffect> {
+    /// Blocks of a run that ended before them: their bodies are still here.
+    pub fn not_connected(&mut self, blocks: &[String]) {
+        self.connecting.retain(|cid| !blocks.contains(cid));
+    }
+    /// The first ready block of the window, then the ready ones built on it.
+    /// The window lists a fork's children heaviest first.
+    fn next_run(&self, tree: &ChainTree, window: &[String], batch: usize) -> Vec<String> {
+        let ready: Vec<_> = window
+            .iter()
+            .filter(|cid| self.arrived.contains(*cid) && !self.awaiting_parent.contains_key(*cid))
+            .collect();
+        let Some(first) = ready.iter().find(|cid| {
+            tree.parent(cid)
+                .is_none_or(|p| tree.has_executed_ancestry(p))
+        }) else {
+            return vec![];
+        };
+        let mut next = BTreeMap::new();
+        for cid in &ready {
+            if let Some(parent) = tree.parent(cid) {
+                next.entry(parent).or_insert(*cid);
+            }
+        }
+        let mut run = vec![(*first).clone()];
+        while run.len() < batch
+            && let Some(child) = next.get(run[run.len() - 1].as_str())
+        {
+            run.push((*child).clone());
+        }
+        run
+    }
+    pub fn schedule(
+        &mut self,
+        tree: &ChainTree,
+        count: usize,
+        batch: usize,
+        now: i64,
+    ) -> Vec<BodyEffect> {
         let window = body_window(tree, count);
         let wanted: BTreeSet<_> = window.iter().cloned().collect();
         let mut effects: Vec<_> = self
@@ -238,18 +273,16 @@ impl BodyPipeline {
                 effects.push(BodyEffect::Fetch(cid.clone()));
             }
         }
-        if self.connecting.is_none()
-            && let Some(next) = window.iter().find(|cid| {
-                self.arrived.contains(*cid)
-                    && !self.awaiting_parent.contains_key(*cid)
-                    && tree
-                        .parent(cid)
-                        .is_none_or(|p| tree.has_executed_ancestry(p))
-            })
-            && let Some(job) = tree.connect_job(next, None)
-        {
-            self.connecting = Some(next.clone());
-            effects.push(BodyEffect::Connect(job));
+        if self.connecting.is_empty() {
+            let run = self.next_run(tree, &window, batch.max(1));
+            let jobs: Vec<_> = run
+                .iter()
+                .map_while(|cid| tree.connect_job(cid, None))
+                .collect();
+            if !jobs.is_empty() && jobs.len() == run.len() {
+                self.connecting = run;
+                effects.push(BodyEffect::Connect(jobs));
+            }
         }
         effects
     }

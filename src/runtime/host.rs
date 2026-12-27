@@ -164,7 +164,7 @@ enum Fetch {
 enum Work {
     ReadEndpoints(u64, Vec<String>),
     Chain(ChainEffects),
-    RootConnect(lattice_block_tree::ConnectJob),
+    RootConnect(Vec<lattice_block_tree::ConnectJob>),
     ChildConnect(Vec<String>, lattice_block_tree::ConnectJob),
     Child(Vec<String>, ChainEffects),
     ChildMining(Vec<String>, Box<MiningEffect>),
@@ -885,7 +885,7 @@ impl Host {
         let mut deferred_connections = VecDeque::new();
         while let Some(work) = self.queue.pop_front() {
             match work {
-                Work::RootConnect(job) => deferred_connections.push_back(Work::RootConnect(job)),
+                Work::RootConnect(jobs) => deferred_connections.push_back(Work::RootConnect(jobs)),
                 Work::ChildConnect(path, job) => {
                     deferred_connections.push_back(Work::ChildConnect(path, job))
                 }
@@ -1019,8 +1019,8 @@ impl Host {
                                 }
                                 self.needs_fetch.remove(&cid);
                             }
-                            BodyEffect::Connect(job) => {
-                                deferred_connections.push_back(Work::RootConnect(job));
+                            BodyEffect::Connect(jobs) => {
+                                deferred_connections.push_back(Work::RootConnect(jobs));
                             }
                         }
                     }
@@ -1212,8 +1212,8 @@ impl Host {
                 break;
             };
             match job {
-                Work::RootConnect(job) => {
-                    if let Some(task) = self.prepare_connection(job)? {
+                Work::RootConnect(jobs) => {
+                    if let Some(task) = self.prepare_connection(jobs)? {
                         self.preflights.start_connection(task);
                     }
                 }

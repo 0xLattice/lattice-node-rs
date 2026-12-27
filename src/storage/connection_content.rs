@@ -9,7 +9,7 @@ use lattice_volume_broker::{DiskReadSnapshot, RetainedRootBroker};
 use std::sync::Arc;
 
 pub(crate) struct ConnectionContent {
-    snapshot: DiskReadSnapshot,
+    snapshot: Arc<DiskReadSnapshot>,
     lease: ContentLease,
 }
 /// The retained content alone. A snapshot is an open read transaction, and
@@ -88,13 +88,13 @@ impl Sources<'_> {
 }
 impl ConnectionContent {
     pub(crate) fn new(
-        snapshot: DiskReadSnapshot,
+        snapshot: impl Into<Arc<DiskReadSnapshot>>,
         storage: Arc<NodeStorage>,
         cid: &str,
         original_jobs: Vec<String>,
     ) -> Self {
         Self {
-            snapshot,
+            snapshot: snapshot.into(),
             lease: ContentLease {
                 state_jobs: Mutex::new(BTreeSet::new()),
                 read_job: format!("connection-read-{cid}"),
@@ -105,6 +105,10 @@ impl ConnectionContent {
     }
     pub(crate) fn into_lease(self) -> ContentLease {
         self.lease
+    }
+    /// Hands back the pins of a body that was not connected.
+    pub(crate) fn into_pins(mut self) -> Vec<String> {
+        std::mem::take(&mut self.lease.original_jobs)
     }
     pub(crate) fn snapshot(&self) -> &DiskReadSnapshot {
         &self.snapshot

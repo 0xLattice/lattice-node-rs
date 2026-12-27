@@ -14,6 +14,8 @@ pub struct NodeStorage {
     pub(super) turn: turn::TurnGate,
     pub(super) turn_releases: Mutex<Option<Vec<(String, Roots)>>>,
     pub(super) turn_failed: std::sync::atomic::AtomicBool,
+    /// The turn wrote content its facts name and the disk may not hold yet.
+    pub(super) turn_unsettled: std::sync::atomic::AtomicBool,
     _directory_lock: StorageDirectoryLock,
 }
 impl NodeStorage {
@@ -57,6 +59,7 @@ impl NodeStorage {
             turn: turn::TurnGate::new(),
             turn_releases: Mutex::new(None),
             turn_failed: std::sync::atomic::AtomicBool::new(false),
+            turn_unsettled: std::sync::atomic::AtomicBool::new(false),
             _directory_lock: lock,
         })
     }
@@ -578,8 +581,14 @@ impl NodeStorage {
                 self.connection_state(&block.post_state.raw_cid, &content_id(block)?, &level.path)?;
             self.retained_again(&self.scope, &roots);
             roots.extend(volumes.iter().map(|v| v.root.clone()));
-            self.broker
-                .store_retained(volumes, &BTreeMap::from([(self.scope.clone(), roots)]))?;
+            let retained = BTreeMap::from([(self.scope.clone(), roots)]);
+            if self.turn_releases.lock().unwrap().is_some() {
+                self.broker.store_unsettled(volumes, &retained)?;
+                self.turn_unsettled
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                self.broker.store_retained(volumes, &retained)?;
+            }
             return self.store.stage_node_facts(&[level], log_id);
         }
         self.promote_connection_state(&block.post_state.raw_cid, &content_id(block)?, &level.path)?;

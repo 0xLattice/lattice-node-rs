@@ -183,7 +183,7 @@ impl ChildChainCore {
         ChainEffects {
             sync: sync.effects,
             headers: vec![],
-            bodies: self.bodies.schedule(&self.tree, self.body_window, now),
+            bodies: self.bodies.schedule(&self.tree, self.body_window, 1, now),
         }
     }
     fn published(&mut self, admitted: HeaderImport, now: i64) -> Result<ChainEffects, StoreError> {
@@ -376,10 +376,10 @@ impl ChildChainCore {
         wanted
     }
     pub(crate) fn owns_connection(&self, cid: &str) -> bool {
-        self.bodies.connecting.as_deref() == Some(cid)
+        self.bodies.connecting.iter().any(|c| c == cid)
     }
     fn connecting(&self, cid: &str) -> Result<(), StoreError> {
-        if self.bodies.connecting.as_deref() != Some(cid) {
+        if !self.owns_connection(cid) {
             return Err(StoreError::InvalidConfiguration(
                 "stale or unsolicited child completion".into(),
             ));
@@ -711,14 +711,14 @@ impl ChildChainCore {
                 self.execution_result(cid, result, now)
             }
             ChildConnectionExecution::Unavailable => {
-                if self.bodies.connecting.as_deref() == Some(cid) {
+                if self.owns_connection(cid) {
                     Ok(self.body_unavailable(cid, now))
                 } else {
                     Ok(ChainEffects::default())
                 }
             }
             ChildConnectionExecution::AwaitingParent(link) => {
-                if self.bodies.connecting.as_deref() == Some(cid) {
+                if self.owns_connection(cid) {
                     self.bodies.await_parent(
                         cid.into(),
                         CrossChainEvidenceRequirement::ParentStateContinuity(link),

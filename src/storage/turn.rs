@@ -180,6 +180,13 @@ impl NodeStorage {
         if self.turn_failed.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(StoreError::Corrupt("constituent fact turn failed".into()).into());
         }
+        // Content, then the facts that name it: one wait each for the turn.
+        if self
+            .turn_unsettled
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            self.broker.settle().map_err(StoreError::from)?;
+        }
         self.store
             .db
             .lock()

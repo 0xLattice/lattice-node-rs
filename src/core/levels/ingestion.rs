@@ -241,8 +241,12 @@ impl ChildChainCore {
                     ) {
                         self.bodies
                             .parent_facts_present(std::slice::from_ref(&child_cid));
-                        turn.bodies
-                            .extend(self.bodies.schedule(&self.tree, self.body_window, now));
+                        turn.bodies.extend(self.bodies.schedule(
+                            &self.tree,
+                            self.body_window,
+                            1,
+                            now,
+                        ));
                     }
                     return Ok(turn);
                 }

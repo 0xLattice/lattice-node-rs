@@ -114,7 +114,12 @@ impl RootChainCore {
         ChainEffects {
             sync: turn.effects,
             headers: vec![],
-            bodies: self.bodies.schedule(&self.tree, self.body_window, now),
+            bodies: self.bodies.schedule(
+                &self.tree,
+                self.body_window,
+                super::body::CONNECT_BATCH,
+                now,
+            ),
         }
     }
     /// Stage a cloned sync turn before swapping it into the live core. A failed
@@ -182,7 +187,7 @@ impl RootChainCore {
         verified: &lattice_validation::VerifiedRootTransition,
         now: i64,
     ) -> Result<ChainEffects, StoreError> {
-        if self.bodies.connecting.as_deref() != Some(verified.block_cid()) {
+        if !self.owns_root_connection(verified.block_cid()) {
             return Err(StoreError::InvalidConfiguration(
                 "stale or unsolicited connect completion".into(),
             ));
@@ -334,7 +339,7 @@ impl RootChainCore {
         wanted
     }
     pub fn owns_root_connection(&self, cid: &str) -> bool {
-        self.bodies.connecting.as_deref() == Some(cid)
+        self.bodies.connecting.iter().any(|c| c == cid)
     }
     /// A completed worker whose evidence changed must free its slot and let
     /// the ordinary pipeline decide whether to connect again or fetch/wait.
@@ -342,6 +347,11 @@ impl RootChainCore {
         if self.owns_root_connection(cid) {
             self.bodies.completed(cid);
         }
+        self.finish(SyncTurn::default(), now)
+    }
+    /// A run ended before these blocks: they are connected again.
+    pub fn roots_not_connected(&mut self, blocks: &[String], now: i64) -> ChainEffects {
+        self.bodies.not_connected(blocks);
         self.finish(SyncTurn::default(), now)
     }
     pub fn body_unavailable(&mut self, cid: &str, now: i64) -> ChainEffects {
@@ -404,7 +414,7 @@ impl RootChainCore {
         now: i64,
     ) -> Result<ChainEffects, StoreError> {
         let cid = rejection.block_hash().to_owned();
-        if self.bodies.connecting.as_deref() != Some(&cid) {
+        if !self.owns_root_connection(&cid) {
             return Err(StoreError::InvalidConfiguration(
                 "stale or unsolicited rejection completion".into(),
             ));

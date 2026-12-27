@@ -15,7 +15,7 @@ pub(super) enum Completion {
     Root(PreflightCompletion),
     Child(Vec<String>, PreflightCompletion),
     Template(Box<templates::TemplateCompletion>),
-    Connection(connections::ConnectionCompletion),
+    Connection(connections::ConnectionRunCompletion),
     ChildConnection(Box<child_connections::Completion>),
 }
 const MAX_WORKERS: usize = 4;
@@ -55,7 +55,7 @@ impl Preflights {
                 .map(|done| Completion::ChildConnection(Box::new(done)))
         });
     }
-    pub(super) fn start_connection(&mut self, task: connections::ConnectionTask) {
+    pub(super) fn start_connection(&mut self, task: connections::ConnectionRun) {
         self.spawn(move || task.run().map(Completion::Connection));
     }
     pub(super) fn spawn(

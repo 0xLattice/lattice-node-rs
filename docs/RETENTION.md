@@ -68,6 +68,10 @@ remains outstanding.
 
 ## What a block waits for
 
+Blocks whose bodies are here are connected in runs of up to 32, each built on
+the one before, in one job and one turn. The waits below are for the run, not
+for each block of it: its content, then its facts, then its effects.
+
 Two commits wait for the disk: the block's content with what retains it, then
 its facts. Leases (`…:fetch:…` scopes, which a start throws away) are written in
 order and do not wait; the content's commit makes those before it durable too.

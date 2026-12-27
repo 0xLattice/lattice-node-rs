@@ -219,14 +219,14 @@ fn child_parent_wake_durability_and_rehosting() {
     assert!(
         turn.bodies
             .iter()
-            .any(|e| matches!(e,BodyEffect::Connect(j) if j.block_hash()==cid))
+            .any(|e| matches!(e,BodyEffect::Connect(j) if j[0].block_hash()==cid))
     );
     let job = turn
         .bodies
         .iter()
         .find_map(|e| {
             if let BodyEffect::Connect(j) = e {
-                Some(j.clone())
+                Some(j[0].clone())
             } else {
                 None
             }
@@ -256,7 +256,7 @@ fn child_parent_wake_durability_and_rehosting() {
         .iter()
         .find_map(|e| {
             if let BodyEffect::Connect(j) = e {
-                Some(j.clone())
+                Some(j[0].clone())
             } else {
                 None
             }
@@ -283,7 +283,7 @@ fn child_parent_wake_durability_and_rehosting() {
             .1
             .bodies
             .iter()
-            .any(|e| matches!(e,BodyEffect::Connect(j) if j.block_hash()==cid))
+            .any(|e| matches!(e,BodyEffect::Connect(j) if j[0].block_hash()==cid))
     );
     let job = turns[0]
         .1
@@ -291,7 +291,7 @@ fn child_parent_wake_durability_and_rehosting() {
         .iter()
         .find_map(|e| {
             if let BodyEffect::Connect(j) = e {
-                Some(j.clone())
+                Some(j[0].clone())
             } else {
                 None
             }
@@ -423,7 +423,7 @@ fn child_parent_wake_durability_and_rehosting() {
         .iter()
         .find_map(|e| {
             if let BodyEffect::Connect(j) = e {
-                Some(j.clone())
+                Some(j[0].clone())
             } else {
                 None
             }

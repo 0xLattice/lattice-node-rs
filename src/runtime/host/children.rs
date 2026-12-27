@@ -271,8 +271,10 @@ impl Host {
                     }
                     self.needs_fetch.remove(&cid);
                 }
-                BodyEffect::Connect(job) => {
-                    self.queue.push_back(Work::ChildConnect(path.clone(), job));
+                BodyEffect::Connect(jobs) => {
+                    for job in jobs {
+                        self.queue.push_back(Work::ChildConnect(path.clone(), job));
+                    }
                 }
             }
         }

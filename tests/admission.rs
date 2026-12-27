@@ -448,7 +448,7 @@ fn root_core_does_not_release_or_remember_cursor_turn_before_sql_commit() {
     assert!(core.connected_root(&capability, 2001).is_err());
     let effects = core.body_arrived(&cid, 2001);
     assert!(effects.bodies.iter().any(
-        |e| matches!(e,lattice_node::core::body::BodyEffect::Connect(job) if job.block_hash()==cid)
+        |e| matches!(e,lattice_node::core::body::BodyEffect::Connect(jobs) if jobs[0].block_hash()==cid)
     ));
     core.connected_root(&capability, 2002).unwrap();
     assert!(core.tree().is_executed(&cid));

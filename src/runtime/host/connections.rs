@@ -15,22 +15,80 @@ pub(super) struct ConnectionCompletion {
     verdict: RootConnectionCompletion,
     content: crate::storage::ConnectionContent,
 }
+/// Blocks each built on the one before, connected in one job. A block reads
+/// the states the earlier ones produced from memory: none is stored until the
+/// verdicts are admitted, in one turn. The run ends at the first block without
+/// a valid verdict, as those after it would read a state that was not produced.
+pub(super) struct ConnectionRun(pub(super) Vec<ConnectionTask>);
+pub(super) struct ConnectionRunCompletion {
+    done: Vec<ConnectionCompletion>,
+    not_run: Vec<ConnectionTask>,
+}
+/// What the earlier blocks of a run produced.
+#[derive(Default)]
+struct Produced {
+    volumes: Vec<lattice_cashew::SerializedVolume>,
+    entries: BTreeMap<String, Vec<u8>>,
+}
+struct RunSource<'a> {
+    produced: &'a Produced,
+    held: acquire::Source<'a>,
+}
+impl lattice_cashew::ContentSource for RunSource<'_> {
+    fn fetch(&self, cid: &str) -> Result<Vec<u8>, lattice_cashew::Error> {
+        match self.produced.entries.get(cid) {
+            Some(bytes) => Ok(bytes.clone()),
+            None => self.held.fetch(cid),
+        }
+    }
+}
+impl ConnectionRun {
+    pub(super) fn run(self) -> Result<ConnectionRunCompletion, crate::storage::StoreError> {
+        let mut blocks = self.0.into_iter();
+        let (mut done, mut produced) = (vec![], Produced::default());
+        while let Some(block) = blocks.next() {
+            let completion = block.run(&produced)?;
+            let accepted = completion.verdict.accepted_header();
+            if let Some(header) = accepted
+                && blocks.len() > 0
+            {
+                let volumes = lattice_cashew::volume::serialize_recursive(header, &())?;
+                for volume in &volumes {
+                    produced.entries.extend(volume.entries.clone());
+                }
+                produced.volumes.extend(volumes);
+            }
+            let ended = accepted.is_none();
+            done.push(completion);
+            if ended {
+                break;
+            }
+        }
+        Ok(ConnectionRunCompletion {
+            done,
+            not_run: blocks.collect(),
+        })
+    }
+}
 impl ConnectionTask {
-    pub(super) fn run(self) -> Result<ConnectionCompletion, crate::storage::StoreError> {
+    fn run(self, produced: &Produced) -> Result<ConnectionCompletion, crate::storage::StoreError> {
         let verdict = self.task.run(
-            &acquire::Source {
-                snapshot: self.content.snapshot(),
-                session: &self.session,
+            &RunSource {
+                produced,
+                held: acquire::Source {
+                    snapshot: self.content.snapshot(),
+                    session: &self.session,
+                },
             },
             now(),
         )?;
         self.session.check()?;
         if let Some(header) = verdict.accepted_header() {
-            self.content.preserve_acquired(
-                header,
-                &self.session.volumes(),
-                &self.session.entries(),
-            )?;
+            let mut volumes = self.session.volumes();
+            volumes.extend(produced.volumes.iter().cloned());
+            let mut entries = self.session.entries();
+            entries.extend(produced.entries.clone());
+            self.content.preserve_acquired(header, &volumes, &entries)?;
         }
         Ok(ConnectionCompletion {
             verdict,
@@ -70,101 +128,146 @@ impl Host {
     }
     pub(super) fn prepare_connection(
         &mut self,
-        job: ConnectJob,
-    ) -> anyhow::Result<Option<ConnectionTask>> {
-        if !self.chain.owns_root_connection(job.block_hash())
-            || self.active_connections.contains(job.block_hash())
-        {
+        jobs: Vec<ConnectJob>,
+    ) -> anyhow::Result<Option<ConnectionRun>> {
+        let mut tasks: Vec<RootConnectionTask> = vec![];
+        for job in &jobs {
+            if !self.chain.owns_root_connection(job.block_hash())
+                || self.active_connections.contains(job.block_hash())
+            {
+                break;
+            }
+            let tree = self.chain.tree();
+            let prepared = match tasks.last() {
+                None => tree.prepare_root_connection(job),
+                Some(before) => tree.prepare_root_connection_after(job, before.block_hash()),
+            };
+            match prepared {
+                Ok(task) => tasks.push(task),
+                Err(
+                    AdmissionError::StalePreparation
+                    | AdmissionError::UnavailableEvidence
+                    | AdmissionError::NotAcceptedAtCurrentChain,
+                ) => {
+                    let effects = self
+                        .chain
+                        .root_connection_superseded(job.block_hash(), now());
+                    self.queue.push_back(Work::Chain(effects));
+                    break;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let left: Vec<_> = jobs[tasks.len()..]
+            .iter()
+            .map(|job| job.block_hash().to_owned())
+            .filter(|cid| {
+                self.chain.owns_root_connection(cid) && !self.active_connections.contains(cid)
+            })
+            .collect();
+        if !left.is_empty() {
+            let effects = self.chain.roots_not_connected(&left, now());
+            self.queue.push_back(Work::Chain(effects));
+        }
+        if tasks.is_empty() {
             return Ok(None);
         }
-        let task = match self.chain.tree().prepare_root_connection(&job) {
-            Ok(task) => task,
-            Err(
-                AdmissionError::StalePreparation
-                | AdmissionError::UnavailableEvidence
-                | AdmissionError::NotAcceptedAtCurrentChain,
-            ) => {
-                let effects = self
-                    .chain
-                    .root_connection_superseded(job.block_hash(), now());
-                self.queue.push_back(Work::Chain(effects));
-                return Ok(None);
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let snapshot = self.storage.preflight_snapshot()?;
-        // The WAL reader now owns the issued template inputs.
-        self.queued_template_content.remove(task.block_hash());
-        // The completion owns both the snapshot and original body pins. It
-        // additionally preserves reachable available dependencies on its worker.
-        let content = crate::storage::ConnectionContent::new(
-            snapshot,
-            self.storage.clone(),
-            task.block_hash(),
-            self.connection_pins
-                .remove(task.block_hash())
-                .unwrap_or_default(),
-        );
-        self.active_connections.insert(task.block_hash().to_owned());
-        Ok(Some(ConnectionTask {
-            task,
-            content,
-            session: acquire::Session::new(
-                self.acquisition_requests.clone(),
-                self.content_cache.clone(),
-            ),
-        }))
+        let snapshot = Arc::new(self.storage.preflight_snapshot()?);
+        let mut run = vec![];
+        for task in tasks {
+            // The WAL reader now owns the issued template inputs.
+            self.queued_template_content.remove(task.block_hash());
+            // The completion owns both the snapshot and original body pins. It
+            // additionally preserves reachable available dependencies on its worker.
+            let content = crate::storage::ConnectionContent::new(
+                snapshot.clone(),
+                self.storage.clone(),
+                task.block_hash(),
+                self.connection_pins
+                    .remove(task.block_hash())
+                    .unwrap_or_default(),
+            );
+            self.active_connections.insert(task.block_hash().to_owned());
+            run.push(ConnectionTask {
+                task,
+                content,
+                session: acquire::Session::new(
+                    self.acquisition_requests.clone(),
+                    self.content_cache.clone(),
+                ),
+            });
+        }
+        Ok(Some(ConnectionRun(run)))
     }
     pub(super) fn complete_connection(
         &mut self,
-        completion: ConnectionCompletion,
+        completion: ConnectionRunCompletion,
     ) -> anyhow::Result<()> {
-        let ConnectionCompletion { verdict, content } = completion;
-        let cid = verdict.block_hash().to_owned();
-        // An issued worker is independent of fetch/pipeline ownership. A
-        // reorg/refetch may clear that slot while its content verdict remains
-        // valid. Only an actually issued completion may cross this boundary.
-        if !self.active_connections.remove(&cid) {
-            return Ok(());
+        let mut left = vec![];
+        for ConnectionTask { task, content, .. } in completion.not_run {
+            let cid = task.block_hash().to_owned();
+            self.active_connections.remove(&cid);
+            self.connection_pins
+                .entry(cid.clone())
+                .or_default()
+                .extend(content.into_pins());
+            left.push(cid);
         }
-        let Some(result) = self.chain.tree().complete_root_connection(verdict)? else {
-            let effects = self.chain.root_connection_superseded(&cid, now());
-            self.queue.push_back(Work::Chain(effects));
-            return Ok(());
-        };
         let storage = self.storage.clone();
+        // One turn for the run: its content, then its facts, then its effects.
         storage.atomic_fact_turn(|| -> anyhow::Result<()> {
-            let effects = match result {
-                RootConnectionExecution::Accepted(verified) => {
-                    self.needs_fetch.remove(&cid);
-                    let effects = self.chain.connected_issued_root(&verified, now())?;
-                    if let Some(block) = verified.header().0.node.as_ref()
-                        && let Some(children) = block.children.node.as_ref()
-                    {
-                        self.executed_children.extend(children.keys().cloned());
-                    }
-                    effects
+            for ConnectionCompletion { verdict, content } in completion.done {
+                let cid = verdict.block_hash().to_owned();
+                // An issued worker is independent of fetch/pipeline ownership. A
+                // reorg/refetch may clear that slot while its content verdict remains
+                // valid. Only an actually issued completion may cross this boundary.
+                if !self.active_connections.remove(&cid) {
+                    continue;
                 }
-                RootConnectionExecution::Rejected(rejected) => {
-                    self.chain.connected_issued_rejection(rejected, now())?
-                }
-                RootConnectionExecution::Unavailable => {
-                    if self.chain.owns_root_connection(&cid) {
-                        self.needs_fetch.insert(cid.clone());
-                        self.chain.body_unavailable(&cid, now())
-                    } else {
-                        ChainEffects::default()
-                    }
-                }
-            };
-            self.queue.push_back(Work::Chain(effects));
+                self.complete_root(&cid, verdict)?;
+                // Descendant effects consume input/body dependencies in the next drain;
+                // keep the lease alive until that complete synchronous drain finishes.
+                self.completed_connection_content.push(content);
+            }
+            if !left.is_empty() {
+                let effects = self.chain.roots_not_connected(&left, now());
+                self.queue.push_back(Work::Chain(effects));
+            }
             self.tip_changed()?;
             self.wake_children()?;
             Ok(())
-        })?;
-        // Descendant effects consume input/body dependencies in the next drain;
-        // keep the lease alive until that complete synchronous drain finishes.
-        self.completed_connection_content.push(content);
+        })
+    }
+    fn complete_root(
+        &mut self,
+        cid: &str,
+        verdict: RootConnectionCompletion,
+    ) -> anyhow::Result<()> {
+        let effects = match self.chain.tree().complete_root_connection(verdict)? {
+            None => self.chain.root_connection_superseded(cid, now()),
+            Some(RootConnectionExecution::Accepted(verified)) => {
+                self.needs_fetch.remove(cid);
+                let effects = self.chain.connected_issued_root(&verified, now())?;
+                if let Some(block) = verified.header().0.node.as_ref()
+                    && let Some(children) = block.children.node.as_ref()
+                {
+                    self.executed_children.extend(children.keys().cloned());
+                }
+                effects
+            }
+            Some(RootConnectionExecution::Rejected(rejected)) => {
+                self.chain.connected_issued_rejection(rejected, now())?
+            }
+            Some(RootConnectionExecution::Unavailable) => {
+                if self.chain.owns_root_connection(cid) {
+                    self.needs_fetch.insert(cid.to_owned());
+                    self.chain.body_unavailable(cid, now())
+                } else {
+                    ChainEffects::default()
+                }
+            }
+        };
+        self.queue.push_back(Work::Chain(effects));
         Ok(())
     }
 }
@@ -239,7 +342,7 @@ mod tests {
             .unwrap();
         (template, block)
     }
-    pub(super) fn prepare(host: &mut Host, block: &Block) -> ConnectionTask {
+    pub(super) fn prepare(host: &mut Host, block: &Block) -> ConnectionRun {
         let cid = content_id(block).unwrap();
         let scope = format!("test-connect-{cid}");
         let volumes =
@@ -258,7 +361,7 @@ mod tests {
             .bodies
             .into_iter()
             .find_map(|e| match e {
-                BodyEffect::Connect(job) => Some(job),
+                BodyEffect::Connect(jobs) => Some(jobs),
                 _ => None,
             })
             .unwrap();
@@ -348,6 +451,104 @@ mod tests {
             assert!(host.chain.tree().is_executed(&cid))
         })
         .await;
+        running.handle.shutdown().await;
+        running.task.await.unwrap().unwrap();
+    }
+    /// Four blocks whose bodies are all here, the third with a state its
+    /// execution does not give: the first two are executed, and stay so.
+    #[tokio::test(flavor = "current_thread")]
+    async fn blocks_before_an_invalid_one_are_executed_and_recovered() {
+        let (author_dir, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let author = start(config(author_dir.path())).await.unwrap();
+        let mut blocks = vec![];
+        for _ in 0..4 {
+            let (template, block) = block(&author.handle).await;
+            let (_, mined) = author
+                .handle
+                .request(
+                    "/mining/work",
+                    json!({"workID":template["workID"],"nonce":block.nonce}),
+                )
+                .await
+                .unwrap();
+            assert_eq!(mined["accepted"], true, "{mined}");
+            blocks.push(block);
+        }
+        author.handle.shutdown().await;
+        author.task.await.unwrap().unwrap();
+        fn mine(block: &mut Block) {
+            block.nonce = (0..100000)
+                .find(|nonce| {
+                    block.nonce = *nonce;
+                    block.has_valid_pow()
+                })
+                .unwrap();
+        }
+        let wrong = lattice_cashew::cid_for_bytes(0x71, b"not the state");
+        blocks[2].post_state = Volume(Header::from_cid(&wrong).unwrap());
+        mine(&mut blocks[2]);
+        blocks[3].parent = Some(Volume(
+            Header::from_cid(&content_id(&blocks[2]).unwrap()).unwrap(),
+        ));
+        blocks[3].prev_state = blocks[2].post_state.clone();
+        mine(&mut blocks[3]);
+        let cids: Vec<_> = blocks.iter().map(|b| content_id(b).unwrap()).collect();
+
+        let running = start(config(dir.path())).await.unwrap();
+        inspect(&running.handle, move |host| {
+            for block in &blocks {
+                let volumes = lattice_cashew::volume::serialize_recursive(
+                    &Volume::new(block.clone()).unwrap(),
+                    &(),
+                )
+                .unwrap();
+                let cid = content_id(block).unwrap();
+                host.storage.cache_volumes(&cid, &volumes).unwrap();
+                host.connection_pins
+                    .entry(cid.clone())
+                    .or_default()
+                    .push(cid);
+                let effects = host
+                    .chain
+                    .admit_header(block, block.children.node.as_deref().unwrap(), now())
+                    .unwrap();
+                assert!(effects.bodies.len() <= 1);
+            }
+            // The first last, so that all are ready when it is.
+            for block in blocks.iter().rev() {
+                let effects = host.chain.body_arrived(&content_id(block).unwrap(), now());
+                host.queue.push_back(Work::Chain(effects));
+            }
+        })
+        .await;
+        let (first, second, bad) = (cids[0].clone(), cids[1].clone(), cids[2].clone());
+        timeout(Duration::from_secs(10), async {
+            while !inspect(&running.handle, {
+                let bad = bad.clone();
+                move |host| host.chain.tree().is_excluded_root(&bad)
+            })
+            .await
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        running.handle.shutdown().await;
+        running.task.await.unwrap().unwrap();
+        let mut restart = config(dir.path());
+        restart.bootstrap_volumes.clear();
+        let running = start(restart).await.unwrap();
+        inspect(&running.handle, move |host| {
+            let tree = host.chain.tree();
+            assert!(tree.is_executed(&first) && tree.is_executed(&second));
+            assert_eq!(tree.executed_prefix(), Some(second.as_str()));
+            assert!(!tree.is_executed(&bad) && !tree.is_executed(&cids[3]));
+        })
+        .await;
+        // It mines on the last valid one, whose state it can read.
+        let (_, next) = block(&running.handle).await;
+        assert_eq!(next.height, 3);
         running.handle.shutdown().await;
         running.task.await.unwrap().unwrap();
     }
@@ -660,7 +861,7 @@ mod tests {
             .unwrap();
         let unbundled = reused.clone();
         let task = inspect(&running.handle, move |host| {
-            let task = prepare(host, &candidate);
+            let task = prepare(host, &candidate).0.remove(0);
             // A body bundle need not repeat an unchanged state Volume that was
             // locally held by the executed predecessor when the job started.
             let mut body = lattice_cashew::volume::serialize_recursive(
@@ -736,7 +937,10 @@ mod tests {
             content
                 .preserve(verdict.accepted_header().unwrap())
                 .unwrap();
-            ConnectionCompletion { verdict, content }
+            ConnectionRunCompletion {
+                done: vec![ConnectionCompletion { verdict, content }],
+                not_run: vec![],
+            }
         })
         .await
         .unwrap();

@@ -26,7 +26,7 @@ fn unexecuted_root_window_connects_in_parent_order() {
     assert_eq!(best_window(&tree, 2), vec![cid("r"), cid("a")]);
     assert_eq!(next_to_connect(&tree, 4), vec![cid("r")]);
     let mut pipeline = BodyPipeline::default();
-    let effects = pipeline.schedule(&tree, 4, 0);
+    let effects = pipeline.schedule(&tree, 4, 1, 0);
     assert!(
         effects
             .iter()
@@ -35,15 +35,15 @@ fn unexecuted_root_window_connects_in_parent_order() {
     pipeline.body_fetched(&tree, &cid("c"));
     assert!(
         !pipeline
-            .schedule(&tree, 4, 1)
+            .schedule(&tree, 4, 1, 1)
             .iter()
             .any(|e| matches!(e, BodyEffect::Connect(_)))
     );
     pipeline.body_fetched(&tree, &cid("r"));
-    let jobs = pipeline.schedule(&tree, 4, 2);
+    let jobs = pipeline.schedule(&tree, 4, 1, 2);
     assert!(
         jobs.iter()
-            .any(|e| matches!(e,BodyEffect::Connect(job) if job.block_hash()==cid("r")))
+            .any(|e| matches!(e,BodyEffect::Connect(jobs) if jobs[0].block_hash()==cid("r")))
     );
     pipeline.completed(&cid("r"));
     tree.replay(&BlockImportBatch::validation(cid("r")))
@@ -53,22 +53,51 @@ fn unexecuted_root_window_connects_in_parent_order() {
     assert_eq!(connect_distances(&tree, 4)[&cid("c")], 1);
 }
 #[test]
+fn a_run_follows_the_heaviest_ready_blocks_up_to_its_size() {
+    let tree = tree();
+    let run = |size: usize, here: &[&str]| {
+        let mut pipeline = BodyPipeline::default();
+        pipeline.schedule(&tree, 4, size, 0);
+        for name in here {
+            pipeline.body_fetched(&tree, &cid(name));
+        }
+        pipeline
+            .schedule(&tree, 4, size, 1)
+            .into_iter()
+            .find_map(|e| match e {
+                BodyEffect::Connect(jobs) => Some(
+                    jobs.iter()
+                        .map(|job| job.block_hash().to_owned())
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            })
+    };
+    assert_eq!(
+        run(4, &["r", "a", "c"]),
+        Some(vec![cid("r"), cid("a"), cid("c")])
+    );
+    assert_eq!(run(2, &["r", "a", "c"]), Some(vec![cid("r"), cid("a")]));
+    assert_eq!(run(4, &["r", "c"]), Some(vec![cid("r")]));
+    assert_eq!(run(4, &["a", "c"]), None);
+}
+#[test]
 fn availability_retry_is_not_an_invalidity_verdict() {
     let tree = tree();
     let mut pipeline = BodyPipeline::default();
-    pipeline.schedule(&tree, 4, 0);
+    pipeline.schedule(&tree, 4, 1, 0);
     pipeline.body_fetched(&tree, &cid("r"));
-    pipeline.schedule(&tree, 4, 1);
+    pipeline.schedule(&tree, 4, 1, 1);
     pipeline.park_unavailable(&cid("r"), 2, 100, 500);
     assert!(
         !pipeline
-            .schedule(&tree, 4, 101)
+            .schedule(&tree, 4, 1, 101)
             .iter()
             .any(|e| matches!(e,BodyEffect::Fetch(c) if c==&cid("r")))
     );
     assert!(
         pipeline
-            .schedule(&tree, 4, 102)
+            .schedule(&tree, 4, 1, 102)
             .iter()
             .any(|e| matches!(e,BodyEffect::Fetch(c) if c==&cid("r")))
     );
@@ -78,7 +107,7 @@ fn availability_retry_is_not_an_invalidity_verdict() {
 
 fn asks(pipeline: &mut BodyPipeline, tree: &ChainTree, now: i64) -> bool {
     pipeline
-        .schedule(tree, 4, now)
+        .schedule(tree, 4, 1, now)
         .iter()
         .any(|e| matches!(e, BodyEffect::Fetch(c) if c == &cid("r")))
 }

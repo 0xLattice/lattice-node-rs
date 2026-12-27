@@ -5,10 +5,13 @@ name: windows
 on:
   push:
     branches-ignore: ['codex/**']
+    tags: ['[0-9]*']
   workflow_dispatch:
 
 permissions:
   contents: read
+env:
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
 
 jobs:
   mainnet:
@@ -29,19 +32,50 @@ jobs:
           pin control/platform-revisions.json control lattice-rs control.json
           pin control.json node lattice-node-rs revisions.json
           python control/scripts/platform-bootstrap.py revisions.json --destination sources --report fetched.json
-      - run: cargo +1.96.0 build --release --locked
-        working-directory: sources/lattice-node-rs
+      - name: The node, and the tool that makes a key
         env:
           # Static C runtime: a clean Windows has no VCRUNTIME140.dll.
           RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          (cd sources/lattice-node-rs && cargo +1.96.0 build --release --locked)
+          (cd sources/lattice-ctl-rs && cargo +1.96.0 build --release --locked)
+          mkdir bin && cp target/release/lattice-node.exe target/release/lattice.exe bin
       - name: The released miner
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release download 0.2.1 -R 0xLattice/lattice-miner -p '*windows-amd64.tar.gz'
           mkdir miner && tar -xzf lattice-miner-gpu-*.tar.gz -C miner --strip-components 2
-      - run: python node/tools/test-mainnet.py sources/lattice-node-rs/target/release/lattice-node.exe miner
+      - run: python node/tools/test-mainnet.py bin/lattice-node.exe miner
       - uses: actions/upload-artifact@v4
         with:
           name: lattice-node-windows-amd64
-          path: sources/lattice-node-rs/target/release/lattice-node.exe
+          path: bin
+      # The setup script a person runs, with these programs in place of a release's.
+      - uses: actions/checkout@v4
+        with: {repository: 0xLattice/lattice-miner, ref: windows-native, path: setup, persist-credentials: false}
+      - run: python setup/deploy/windows/test-mine.py miner bin
+
+  # A version tag releases the programs checked above.
+  publish:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: mainnet
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@v4
+        with: {name: lattice-node-windows-amd64, path: programs}
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          grep -q "^version = \"$VERSION\"$" Cargo.toml
+          name="lattice-node-$VERSION-windows-amd64"
+          mkdir -p "$name/bin" && cp programs/*.exe "$name/bin" && cp LICENSE "$name"
+          tar -czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          gh release create "$VERSION" "$name.tar.gz" "$name.tar.gz.sha256" --verify-tag --title "$VERSION" --notes "The Lattice node for Windows, with \`lattice\`, which makes keys."

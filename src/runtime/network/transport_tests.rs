@@ -57,8 +57,11 @@ async fn browser_peer_completes_overlay_hello_and_sees_external_tcp_endpoint() {
                 .hex()
         );
         network.stop().await;
-        let _tcp = TcpListener::bind(ws).await.unwrap();
-        let _udp = tokio::net::UdpSocket::bind(ws).await.unwrap();
+        // Another test may hold the port for a moment once it is free.
+        while TcpListener::bind(ws).await.is_err() || tokio::net::UdpSocket::bind(ws).await.is_err()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     })
     .await
     .unwrap();

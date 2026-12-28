@@ -61,36 +61,45 @@ pub fn request_wipe(layout: &Layout) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&request);
     })
 }
+/// Wipes the storage of a node that does not run. Nothing is asked for where
+/// one does; one cut short is done again at the next start.
+pub fn wipe_stopped(layout: &Layout) -> anyhow::Result<()> {
+    let _lock = StorageDirectoryLock::acquire_soon(layout.storage())?;
+    request_wipe(layout)?;
+    clear(layout)
+}
 /// Wipes the storage if that was asked for; the identity and the settings
 /// stay. One cut short is done again at the next start.
 pub fn perform_requested_wipe(layout: &Layout) -> anyhow::Result<()> {
-    let request = layout.wipe_request();
-    if !request.try_exists()? {
+    if !layout.wipe_request().try_exists()? {
         return Ok(());
     }
     let storage = layout.storage();
-    if storage.try_exists()? {
-        let _lock = StorageDirectoryLock::acquire(&storage)
-            .with_context(|| format!("a wipe was asked for: {}", storage.display()))?;
-        for entry in std::fs::read_dir(&storage)? {
-            let entry = entry?;
-            if entry.file_name() == LOCK_FILE {
-                continue;
-            }
-            let path = entry.path();
-            if !entry.file_type()?.is_dir() {
-                std::fs::remove_file(&path).with_context(|| path.display().to_string())?;
-            } else if let Err(error) = std::fs::remove_dir_all(&path) {
-                // Not the node's, whose storage is files: a disk's own
-                // lost+found, say.
-                crate::log::say(&format!(
-                    "lattice-node: not wiped: {}: {error}",
-                    path.display()
-                ));
-            }
+    let _lock = StorageDirectoryLock::acquire_soon(&storage)
+        .with_context(|| format!("a wipe was asked for: {}", storage.display()))?;
+    clear(layout)
+}
+/// The caller holds the storage lock.
+fn clear(layout: &Layout) -> anyhow::Result<()> {
+    let storage = layout.storage();
+    for entry in std::fs::read_dir(&storage)? {
+        let entry = entry?;
+        if entry.file_name() == LOCK_FILE {
+            continue;
+        }
+        let path = entry.path();
+        if !entry.file_type()?.is_dir() {
+            std::fs::remove_file(&path).with_context(|| path.display().to_string())?;
+        } else if let Err(error) = std::fs::remove_dir_all(&path) {
+            // Not the node's, whose storage is files: a disk's own
+            // lost+found, say.
+            crate::log::say(&format!(
+                "lattice-node: not wiped: {}: {error}",
+                path.display()
+            ));
         }
     }
-    remove_durably(&request)?;
+    remove_durably(&layout.wipe_request())?;
     crate::log::say(&format!(
         "lattice-node: storage wiped as asked ({}); the identity and the settings are kept",
         storage.display()

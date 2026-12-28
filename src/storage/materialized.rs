@@ -44,7 +44,7 @@ impl NodeStorage {
             ));
         }
         let directory = directory.as_ref();
-        let lock = StorageDirectoryLock::acquire(directory)?;
+        let lock = StorageDirectoryLock::acquire_soon(directory)?;
         // First: it refuses another node's storage, which is then untouched.
         let store = NodeStore::open(directory.join("state.db"), genesis)?;
         let broker = DiskBroker::open(directory.join("volumes.db"))?;

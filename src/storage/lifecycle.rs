@@ -8,6 +8,19 @@ pub struct StorageDirectoryLock {
     file: File,
 }
 impl StorageDirectoryLock {
+    /// Waits a little for one that is held: a command only looks whether a
+    /// node holds it, or changes a file.
+    pub fn acquire_soon(directory: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match Self::acquire(directory.as_ref()) {
+                Err(StoreError::DirectoryInUse) if std::time::Instant::now() < until => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                locked => return locked,
+            }
+        }
+    }
     pub fn acquire(directory: impl AsRef<Path>) -> Result<Self, StoreError> {
         std::fs::create_dir_all(directory.as_ref())?;
         let mut options = OpenOptions::new();

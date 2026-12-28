@@ -344,6 +344,45 @@ fn files_edited_by_hand_are_read_at_a_reload() {
     reload_until(&|config| config["status"]["errors"] == json!([]));
     assert_eq!(hosted(root, address)["chains"], json!([]));
 }
+/// The `lattice` command changes the files of a stopped node under its lock,
+/// and looks at the lock to know whether one runs.
+#[test]
+fn a_change_made_while_the_node_starts_is_not_missed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let [listen, rpc, _] = free_ports();
+    let settings = |fee: u64, chains: Value| {
+        json!({"listen":listen,"rpc":rpc,"peers":[],"webSocket":0,
+        "minRelayFee":fee,"hostedChains":chains})
+    };
+    write(root, "lattice.json", settings(5, json!([])));
+    // The first start of a program just built may take a second by itself.
+    let bin = env!("CARGO_BIN_EXE_lattice-node");
+    assert!(
+        Command::new(bin)
+            .arg("--help")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let held = lattice_node::storage::StorageDirectoryLock::acquire(root.join("chains/Nexus"));
+    let (_process, ready) = std::thread::scope(|scope| {
+        let node = scope.spawn(|| start(root));
+        // Long enough to have read the first.
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        write(root, "lattice.json", settings(9, json!(["Nexus/Alpha"])));
+        drop(held.unwrap());
+        node.join().unwrap()
+    });
+    let address = ready["rpc"].as_str().unwrap();
+    let status = get(root, address, "/config")["status"].take();
+    // A slow start read it only then.
+    let used = get(root, address, "/api/fees")["minRelayFee"] == "9";
+    let waits = status["pendingRestart"] == json!(["minRelayFee"]);
+    assert!(used || waits, "{status}");
+    assert_eq!(hosted(root, address)["chains"], json!(["Nexus/Alpha"]));
+}
 /// The node and its other chains run on, and it says which chain and why.
 #[test]
 fn a_chain_that_cannot_start_does_not_stop_the_node() {

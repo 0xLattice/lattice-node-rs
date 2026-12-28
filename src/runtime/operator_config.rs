@@ -201,8 +201,8 @@ impl OperatorConfig {
         (self.plan)(&merged.topology).map(drop)
     }
     /// Reads every file again. What does not check is not used, and is
-    /// reported until something does.
-    pub async fn reload(&self) {
+    /// reported until something does. Whether they checked.
+    pub async fn reload(&self) -> bool {
         let mut state = self.state.lock().await;
         let read = MergedConfig::load(&self.layout.root)
             .and_then(|merged| (self.plan)(&merged.topology).map(|_| merged));
@@ -211,13 +211,14 @@ impl OperatorConfig {
                 state.wanted = wanted;
                 state.reload_error = None;
                 self.converge(&mut state).await;
-                crate::log::say("lattice-node: configuration read again");
+                true
             }
             Err(error) => {
                 crate::log::say(&format!(
                     "lattice-node: configuration not read again: {error:#}"
                 ));
                 state.reload_error = Some(format!("reload: {error:#}"));
+                false
             }
         }
     }

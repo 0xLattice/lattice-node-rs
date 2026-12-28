@@ -595,11 +595,15 @@ async fn run(
             };
             let config = OperatorConfig::new(layout, merged, Box::new(plan), host.handle.clone());
             config.start().await;
+            // They may have been changed until the storage was locked.
+            config.reload().await;
             let reloaded = config.clone();
             tokio::spawn(async move {
                 loop {
                     reload.notified().await;
-                    reloaded.reload().await;
+                    if reloaded.reload().await {
+                        lattice_node::log::say("lattice-node: configuration read again");
+                    }
                 }
             });
             Some(config)

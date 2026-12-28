@@ -178,15 +178,11 @@ impl Host {
             ),
             None => (self.chain.progress(), Some(self.mining.state())),
         };
-        let (parent_weighed, parent_caught_up) = match self.seen.get(&path[..path.len() - 1]) {
-            Some(parent) => (
-                parent.latches.headers_synced,
-                parent.latches.synced && parent.caught_up,
-            ),
-            None => (true, true),
-        };
+        // A root has no parent to wait for.
+        let parent = self.seen.get(&path[..path.len() - 1]);
+        let parent_caught_up = parent.is_none_or(|p| p.latches.synced && p.caught_up);
         let tip = progress.tree.heaviest_executed_tip(&BTreeSet::new());
-        let (mut sync, waiting) = progress.status(&tip, window, parent_weighed);
+        let (mut sync, waiting) = progress.status(&tip, window);
         let before = self.seen.get(path);
         let latches = progress.latched(
             before.map_or_else(Latches::default, |seen| seen.latches),

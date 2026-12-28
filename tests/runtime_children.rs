@@ -200,6 +200,20 @@ async fn hosted_actor_syncs_proof_bound_child_and_recovers() {
         info["acceptsSubmit"], true,
         "execution must initialize the pool even when the selected header revision is unchanged"
     );
+    // The child read its host's log and executed all of it.
+    let (_, status) = b
+        .handle
+        .request("/status?chainPath=Nexus%2FAlpha", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(status["tipCID"], child_cid);
+    assert_eq!(status["sync"]["blockedOn"], "atTip", "{status}");
+    assert_eq!(status["sync"]["synced"], true, "{status}");
+    assert!(
+        b.handle
+            .metrics(0.)
+            .contains("lattice_chain_synced{chain=\"Nexus/Alpha\"} 1")
+    );
     for route in [
         "/api/deposit-state?chainPath=Nexus%2FAlpha&key=alice%2F1%2F0",
         "/api/receipt-state?chainPath=Nexus%2FAlpha%2FBeta&demander=alice&amount=1&nonce=0",

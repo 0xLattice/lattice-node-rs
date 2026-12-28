@@ -4,7 +4,7 @@ use super::body::{
     BODY_RETRY_BASE, BODY_RETRY_CAP, BodyPipeline, by_weight, connectable, retry_wait,
 };
 use super::stream::HeaderSync;
-use lattice_block_tree::ChainTree;
+use lattice_block_tree::{ChainTree, CrossChainEvidenceRequirement};
 use std::collections::BTreeSet;
 
 /// Every value of `blocked_on`.
@@ -64,15 +64,9 @@ pub struct Progress<'a> {
 }
 impl Progress<'_> {
     /// `tip` is the executed tip, empty before there is one, and `window` the
-    /// chain's body window. `parent_weighed` is whether the parent chain has
-    /// weighed a peer's whole log; true for a root. Also why the block after
-    /// the tip waits, when it does.
-    pub fn status(
-        &self,
-        tip: &str,
-        window: &[String],
-        parent_weighed: bool,
-    ) -> (SyncStatus, Option<String>) {
+    /// chain's body window. Also why the block after the tip waits, when its
+    /// last fetch or connect failed.
+    pub fn status(&self, tip: &str, window: &[String]) -> (SyncStatus, Option<String>) {
         let next: Vec<_> = connectable(self.tree, window).collect();
         let after_tip = next
             .iter()
@@ -85,10 +79,13 @@ impl Progress<'_> {
             bodies_requested: self.bodies.requested.len(),
             bodies_unavailable: window.iter().filter(|cid| self.unavailable(cid)).count(),
             bodies_parked: self.bodies.parked.len(),
-            awaiting_parent_facts: self.bodies.awaiting_parent.len(),
-            blocked_on: if !parent_weighed {
-                "parent"
-            } else if tip != self.tree.canonical_tip() {
+            awaiting_parent_facts: self
+                .bodies
+                .awaiting_parent
+                .keys()
+                .filter(|cid| self.awaits_parent(cid))
+                .count(),
+            blocked_on: if tip != self.tree.canonical_tip() {
                 after_tip
                     .or(next.first().copied())
                     .map_or("stalled", |cid| self.waits_on(cid))
@@ -119,9 +116,18 @@ impl Progress<'_> {
     fn unavailable(&self, cid: &str) -> bool {
         self.bodies.parked.contains_key(cid) && !self.held(cid)
     }
+    /// It needs a block of the parent chain, not a proof of its own work.
+    fn awaits_parent(&self, cid: &str) -> bool {
+        matches!(
+            self.bodies.awaiting_parent.get(cid),
+            Some(CrossChainEvidenceRequirement::ParentStateContinuity(_))
+        )
+    }
     fn waits_on(&self, cid: &str) -> &'static str {
-        if self.bodies.awaiting_parent.contains_key(cid) {
+        if self.awaits_parent(cid) {
             "parent"
+        } else if self.bodies.awaiting_parent.contains_key(cid) {
+            "proofs"
         } else if self.held(cid) {
             "execution"
         } else if self.bodies.parked.contains_key(cid) {
@@ -171,7 +177,7 @@ impl Progress<'_> {
         if self.tree.is_executed(cid) {
             return false;
         }
-        parent_caught_up && self.bodies.awaiting_parent.contains_key(cid)
+        parent_caught_up && self.awaits_parent(cid)
             || !self.bodies.requested.contains(cid)
                 && !self.bodies.arrived.contains(cid)
                 && self.bodies.parked.get(cid).is_some_and(|p| {

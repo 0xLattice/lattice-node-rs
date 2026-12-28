@@ -64,7 +64,8 @@ cookie intact. SIGINT and SIGTERM stop the HTTP listener and host.
 ## Current RPC surface
 
 - `GET /health`: unauthenticated process health.
-- `GET /status`: the fields of `/health`, `version`, `startedAt` and `sync`
+- `GET /status`: the fields of `/health`, `version`, `startedAt`, for Nexus
+  also `templateDigest` and `revision`, and `sync`
   ([What a chain waits on](#what-a-chain-waits-on)).
 - `GET /hosted-chains`: hosted child paths in parent-first order.
 - `POST /hosted-chains`: replace the hosted configuration using `hostChain`,
@@ -116,8 +117,9 @@ wire decoder (including first-value duplicate-key semantics).
 
 ## What a chain waits on
 
-`waiting`, in `/health` and `/status`, says why the block after the tip is not
-executed: `body of <CID>: <reason>`. It is absent when nothing holds it up.
+`waiting`, in `/health` and `/status`, says why the block after the tip could
+not be fetched or executed when last tried: `body of <CID>: <reason>`. It is
+absent while nothing has failed; `blockedOn` always says what the tip waits on.
 
 `sync`, in `/status`, holds what the chain's last step left:
 
@@ -138,7 +140,8 @@ executed: `body of <CID>: <reason>`. It is absent when nothing holds it up.
 | `synced` | Whether the chain has caught up since the node started. |
 
 A chain whose `bestHeaderHeight` is above its `height` and whose tip has not
-moved for long is stuck, and `blockedOn` says on what. `stalled` means that
+moved for long is stuck, and `blockedOn` says on what: `parent` is a block of
+the parent chain, `proofs` a proof of the block's own work. `stalled` means that
 nothing is under way for the next block; it should not last. A node with no
 peers never reports `synced`: it has no one to compare with.
 

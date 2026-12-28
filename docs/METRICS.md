@@ -4,8 +4,9 @@ The authenticated loopback listener exposes `GET /metrics` and `HEAD /metrics`
 using Prometheus text exposition 0.0.4. Use the same cookie authentication as
 other operator routes. The public listener does not expose this endpoint.
 
-The families match Swift node 7.1.1, but for its mining histograms, which this
-node does not have yet:
+The families match Swift node 7.1.1, but for its mining families
+(`lattice_template_build_seconds`, `lattice_work_submission_seconds` and
+`lattice_work_submissions_stale_total`), which this node does not have yet:
 
 - `lattice_chain_tip_height`, with `validated` and `weighed` tiers;
 - `lattice_overlay_peers`, counting authenticated overlay sessions;

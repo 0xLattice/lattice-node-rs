@@ -11,6 +11,7 @@ mod child_connections;
 mod child_mining;
 mod children;
 mod configuration;
+pub use configuration::check_hosting;
 mod connections;
 mod health;
 mod preflight;

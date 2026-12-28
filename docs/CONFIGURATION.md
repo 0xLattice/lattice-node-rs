@@ -24,6 +24,8 @@ What this node reads and does not act on is said at start:
 - `operatorListen`, `operatorTokens`, `operatorAllowedOrigins`: there is no
   remote operator listener.
 
+Settings are read at start only: a `SIGHUP` changes nothing yet.
+
 `externalAddress` must be an IP address here.
 
 The Swift node's storage is not read. A root it has used is refused with its

@@ -285,6 +285,10 @@ impl Topology {
                 self.operator_listen.is_some(),
                 "operatorListen: this node has no remote operator listener",
             ),
+            (
+                self.public_read_rate.is_some() || self.public_read_expensive_rate.is_some(),
+                "publicReadRate, publicReadExpensiveRate: no limit is per client",
+            ),
         ]
         .into_iter()
         .filter(|(set, _)| *set)

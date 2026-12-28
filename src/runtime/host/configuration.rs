@@ -65,6 +65,10 @@ fn assignment(entry: &str) -> anyhow::Result<(Vec<String>, &str)> {
     }
     Ok((path(p)?, value))
 }
+/// Whether a host could start with these hosted chains.
+pub fn check_hosting(body: &Value) -> anyhow::Result<()> {
+    parse(body).map(drop)
+}
 pub(super) fn parse(body: &Value) -> anyhow::Result<HostedConfiguration> {
     let mut children: BTreeMap<Vec<String>, ChildSettings> = BTreeMap::new();
     for entry in entries(body, "hostChain", true)? {

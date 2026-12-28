@@ -178,7 +178,7 @@ impl Config {
 }
 fn overlay_config(
     port: Option<u16>,
-    public_read: Option<SocketAddr>,
+    taken: &[u16],
     external_address: Option<std::net::IpAddr>,
 ) -> anyhow::Result<lattice_node::runtime::network::OverlayConfig> {
     use lattice_node::runtime::network::{OverlayConfig, WebSocketListener};
@@ -186,12 +186,12 @@ fn overlay_config(
     let websocket = match port {
         Some(0) => WebSocketListener::Off,
         Some(port) => {
-            if public_read.is_some_and(|address| address.port() == port) {
-                bail!("webSocketPort must differ from publicRead port");
+            if taken.contains(&port) {
+                bail!("webSocketPort must differ from the other ports");
             }
             WebSocketListener::Required(bind(port))
         }
-        None if public_read.is_some_and(|address| address.port() == 4002) => WebSocketListener::Off,
+        None if taken.contains(&4002) => WebSocketListener::Off,
         None => WebSocketListener::IfAvailable(bind(4002)),
     };
     Ok(OverlayConfig {
@@ -309,31 +309,52 @@ async fn stop_signal() -> anyhow::Result<()> {
 }
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let root = match args.as_slice() {
+        [flag, root] if flag == "--root" => Some(root.as_str()),
+        [one] => one.strip_prefix("--root="),
+        _ => None,
+    };
+    // A service manager's reload, which would end the process, from the start.
+    #[cfg(unix)]
+    if root.is_some() {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut reload = signal(SignalKind::hangup())?;
+        tokio::spawn(async move {
+            while reload.recv().await.is_some() {
+                eprintln!("lattice-node: changed settings are read at the next start");
+            }
+        });
+    }
+    let mut configured = false;
+    match (run(&args, root, &mut configured).await, root) {
+        (Err(error), Some(root)) if !configured => {
+            eprintln!("lattice-node: {root}: {error:#}");
+            std::process::exit(EXIT_CONFIGURATION);
+        }
+        (ended, _) => ended,
+    }
+}
+/// `configured` once the settings are known to be ones it can start from.
+async fn run(args: &[String], root: Option<&str>, configured: &mut bool) -> anyhow::Result<()> {
     let process_start_time = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs_f64();
-    let args: Vec<_> = std::env::args().skip(1).collect();
     if args == ["--help"] || args == ["-h"] {
         println!(
             "Usage: lattice-node --root PATH | --config PATH\n\n--root takes every setting from lattice.json and config.d under PATH.\n--config takes them from one file. See docs/CONFIGURATION.md."
         );
         return Ok(());
     }
-    let (config, base) = match args.as_slice() {
-        [flag, path] if flag == "--config" => {
+    let (config, base) = match (root, args) {
+        (Some(root), _) => Config::of_root(Path::new(root))?,
+        (None, [flag, path]) if flag == "--config" => {
             let path = std::fs::canonicalize(path).context("config file not found")?;
             let config = serde_json::from_slice::<Config>(&read_bounded(&path, 1 << 20)?)
                 .context("invalid node config")?;
             let base = path.parent().context("config has no parent")?;
             (config, base.to_owned())
         }
-        [flag, root] if flag == "--root" => match Config::of_root(Path::new(root)) {
-            Ok(started) => started,
-            Err(error) => {
-                eprintln!("lattice-node: {root}: {error:#}");
-                std::process::exit(EXIT_CONFIGURATION);
-            }
-        },
         _ => bail!("usage: lattice-node --root PATH | --config PATH"),
     };
     let base = base.as_path();
@@ -350,7 +371,7 @@ async fn main() -> anyhow::Result<()> {
         && config.seed_peers.is_none()
         && config.fixed_seed_peers.is_none();
     if default_peers && std::env::var("LATTICE_FORBID_DEFAULT_PEERS").is_ok_and(|v| v == "1") {
-        bail!("LATTICE_FORBID_DEFAULT_PEERS is set: name peers, or none with \"seeds\": []");
+        bail!("LATTICE_FORBID_DEFAULT_PEERS is set: name peers, or none with an empty list");
     }
     let directory = resolve(base, &config.directory);
     let key = identity::load_or_create(&resolve(base, &config.identity_key))?;
@@ -415,7 +436,11 @@ async fn main() -> anyhow::Result<()> {
     });
     let mut overlay = overlay_config(
         config.web_socket_port,
-        config.public_read,
+        &[Some(config.listen), Some(config.rpc), config.public_read]
+            .into_iter()
+            .flatten()
+            .map(|address| address.port())
+            .collect::<Vec<_>>(),
         config.external_address,
     )?;
     let finality = FinalityWindows::new(config.finality_window, config.finality_windows)?;
@@ -430,6 +455,8 @@ async fn main() -> anyhow::Result<()> {
     }
     overlay.resources.validate()?;
     let serving_in_flight_bytes = overlay.resources.serving_max_in_flight_volume_bytes;
+    lattice_node::runtime::host::check_hosting(&hosting)?;
+    *configured = true;
     let mut host = start_with_hosted_overlay_configuration(
         HostConfig {
             directory: directory.clone(),
@@ -579,15 +606,13 @@ mod overlay_tests {
     use lattice_node::runtime::network::WebSocketListener;
     #[test]
     fn browser_listener_default_off_required_and_public_read_collision() {
-        assert!(
-            matches!(overlay_config(None, None, None).unwrap().websocket,
-            WebSocketListener::IfAvailable(address) if address.port() == 4002)
-        );
+        assert!(matches!(overlay_config(None, &[], None).unwrap().websocket,
+            WebSocketListener::IfAvailable(address) if address.port() == 4002));
         assert!(matches!(
-            overlay_config(Some(0), None, None).unwrap().websocket,
+            overlay_config(Some(0), &[], None).unwrap().websocket,
             WebSocketListener::Off
         ));
-        let public = Some("0.0.0.0:4002".parse().unwrap());
+        let public = &[4002];
         assert!(matches!(
             overlay_config(None, public, None).unwrap().websocket,
             WebSocketListener::Off

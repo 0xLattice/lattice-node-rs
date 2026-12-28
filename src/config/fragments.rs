@@ -33,7 +33,8 @@ pub struct Layer {
 }
 impl Layer {
     pub fn parse(name: &str, bytes: &[u8]) -> Result<Self> {
-        let object = serde_json::from_slice(bytes)
+        let object = text(bytes)
+            .and_then(|text| Ok(serde_json::from_str(&text)?))
             .with_context(|| format!("{} must contain one JSON object", file_of(name)))?;
         Ok(Self {
             name: name.into(),
@@ -103,6 +104,19 @@ impl Layer {
         }
         Ok((chains, settings))
     }
+}
+/// UTF-8, or what Windows PowerShell writes: a byte order mark, or UTF-16.
+fn text(bytes: &[u8]) -> Result<String> {
+    let wide = |unit: fn([u8; 2]) -> u16| {
+        let (units, _) = bytes[2..].as_chunks();
+        String::from_utf16(&units.iter().map(|b| unit(*b)).collect::<Vec<_>>())
+    };
+    Ok(match bytes {
+        [0xff, 0xfe, ..] => wide(u16::from_le_bytes)?,
+        [0xfe, 0xff, ..] => wide(u16::from_be_bytes)?,
+        [0xef, 0xbb, 0xbf, rest @ ..] => String::from_utf8(rest.to_vec())?,
+        _ => String::from_utf8(bytes.to_vec())?,
+    })
 }
 fn file_of(layer: &str) -> String {
     match layer {
@@ -262,6 +276,14 @@ impl MergedConfig {
             )
         })?;
         inert.extend(topology.unsupported());
+        if layers
+            .iter()
+            .any(|l| l.object.contains_key(RETIRED_MINING_KEY))
+        {
+            inert.push(format!(
+                "{RETIRED_MINING_KEY}: the miner has its own settings"
+            ));
+        }
         Ok(Self {
             topology,
             tree,

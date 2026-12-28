@@ -90,6 +90,20 @@ fn a_node_starts_from_a_hosts_settings() {
     assert_eq!(nexus["minRelayFee"], "7", "the later file's: {nexus}");
     let alpha = get(address, "/api/chain/info?chainPath=Nexus%2FAlpha", &cookie);
     assert_eq!(alpha["finalityWindow"], "500", "{alpha}");
+    #[cfg(unix)]
+    {
+        // A service manager's reload does not end it.
+        let id = process.0.id().to_string();
+        assert!(
+            Command::new("kill")
+                .args(["-HUP", &id])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        get(address, "/status", &cookie);
+    }
     drop(process);
     // The identity is the root's, not the storage's.
     std::fs::remove_dir_all(root.join("chains")).unwrap();
@@ -109,6 +123,19 @@ fn a_configuration_that_does_not_check_starts_nothing() {
     let (code, said) = refused(dir.path());
     assert_eq!(code, 78, "{said}");
     assert!(said.contains("port 4001 is zero or used twice"), "{said}");
+    // Nor one whose files for a chain are broken.
+    write(
+        dir.path(),
+        "lattice.json",
+        json!({"listen":4001,"rpc":8080,"peers":[],"hostedChains":["Nexus/Alpha"]}),
+    );
+    write(
+        dir.path(),
+        "specs/Nexus%2FAlpha.json",
+        json!({"not":"a spec"}),
+    );
+    let (code, said) = refused(dir.path());
+    assert_eq!(code, 78, "{said}");
     assert!(!dir.path().join("chains").exists());
 }
 /// The two keep their storage in the same place, each in its own form.

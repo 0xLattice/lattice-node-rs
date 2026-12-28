@@ -90,7 +90,7 @@ fn what_does_not_apply_is_left_out_and_reported() {
     assert_eq!(merged.topology.peers, None);
     assert_eq!(merged.topology.finality_windows, None);
     assert_eq!(merged.topology.state_window, None);
-    assert_eq!(merged.inert.len(), 3, "{:?}", merged.inert);
+    assert_eq!(merged.inert.len(), 4, "{:?}", merged.inert);
     // Read by the Swift node, and without effect here.
     let merged = merge(&[(
         "lattice",
@@ -160,6 +160,15 @@ fn fragments_are_read_in_name_order_and_other_files_reported() {
     assert_eq!(merged.layers, ["50-hostmarket", "deploy", "operator"]);
     assert_eq!(merged.topology.min_relay_fee, Some(3));
     assert_eq!(merged.inert.len(), 2, "{:?}", merged.inert);
+    // As Windows PowerShell saves a file.
+    let object = r#"{"minRelayFee":9}"#;
+    let wide = object.encode_utf16().flat_map(u16::to_le_bytes);
+    let marked = [b"\xef\xbb\xbf", object.as_bytes()].concat();
+    for bytes in [marked, [0xff, 0xfe].into_iter().chain(wide).collect()] {
+        std::fs::write(fragments.join("operator.json"), bytes).unwrap();
+        let merged = MergedConfig::load(root.path()).unwrap();
+        assert_eq!(merged.topology.min_relay_fee, Some(9));
+    }
     std::fs::write(root.path().join(FILE_NAME), "broken").unwrap();
     let error = format!("{:#}", MergedConfig::load(root.path()).unwrap_err());
     assert!(error.contains(FILE_NAME), "{error}");

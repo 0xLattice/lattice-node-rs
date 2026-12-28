@@ -8,7 +8,7 @@ use lattice_node::config::{
 };
 use lattice_node::runtime::{
     api::{self, Cookie, RpcBackend, RpcFuture},
-    connections::{Bounded, raise_open_files},
+    connections::{self, raise_open_files},
     host::{
         DiscoveryConfig, FinalityWindows, HostConfig, HostHandle,
         start_with_hosted_overlay_configuration,
@@ -677,7 +677,7 @@ async fn run(
         operator_address = Some(listener.local_addr()?.to_string());
         let origins = config.operator_allowed_origins;
         let app = api::remote_router(operators, tokens, origins);
-        outside.push((Bounded::new(listener, 64.min(open_files / 8)), app));
+        outside.push((listener, app, 64.min(open_files / 8)));
     }
     if let Some(listener) = public_listener {
         public_address = Some(listener.local_addr()?.to_string());
@@ -688,7 +688,7 @@ async fn run(
             config.public_read_fetches,
             serving_in_flight_bytes,
         )?;
-        outside.push((Bounded::new(listener, 512.min(open_files / 4)), app));
+        outside.push((listener, app, 512.min(open_files / 4)));
     }
     let (stop, _) = tokio::sync::watch::channel(false);
     let mut servers = tokio::task::JoinSet::new();
@@ -700,9 +700,8 @@ async fn run(
     };
     let serving = axum::serve(listener, local).with_graceful_shutdown(stopped());
     servers.spawn(serving.into_future());
-    for (listener, app) in outside {
-        let serving = axum::serve(listener, app).with_graceful_shutdown(stopped());
-        servers.spawn(serving.into_future());
+    for (listener, app, bound) in outside {
+        servers.spawn(connections::serve(listener, app, bound, stopped()));
     }
     println!(
         "{}",

@@ -41,10 +41,14 @@ static RECENT: Mutex<Recent> = Mutex::new(Recent {
 /// Says `text`, after the time.
 pub fn say(text: &str) {
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    let text = format!("{} {text}", utc(now.unwrap_or_default().as_secs()));
-    eprintln!("{text}");
-    let mut recent = RECENT.lock().unwrap();
-    text.lines().for_each(|line| recent.keep(line));
+    let line = line(now.unwrap_or_default().as_secs(), text);
+    eprintln!("{line}");
+    RECENT.lock().unwrap().keep(&line);
+}
+/// One line, whatever is in it: a break in a name must not make another.
+fn line(seconds: u64, text: &str) -> String {
+    let text = text.replace(|c: char| c.is_control(), " ");
+    format!("{} {text}", utc(seconds))
 }
 /// The last `count` lines said since the node started.
 pub fn tail(count: usize) -> String {
@@ -79,6 +83,11 @@ mod tests {
         ] {
             assert_eq!(utc(seconds), says);
         }
+    }
+    #[test]
+    fn a_line_is_one_line() {
+        let said = line(0, "no key a\r\n1970-01-01T00:00:00Z forged");
+        assert_eq!(said.lines().count(), 1);
     }
     #[test]
     fn the_oldest_lines_go_first() {

@@ -1,11 +1,18 @@
-//! The connections of a listener others can reach. They are bounded, and one
-//! that says nothing is closed, so that strangers holding connections open
-//! take neither the listener for good nor the files the node itself needs.
-use axum::serve::Listener;
+//! The connections of a listener others can reach. They are bounded, and each
+//! has a while to ask in, so that strangers holding connections open take
+//! neither the listener for good nor the files the node itself needs. How
+//! long an answer takes is not bounded here, only how long none of it is taken.
+use axum::Router;
+use hyper::server::conn::http1;
+use hyper_util::{
+    rt::{TokioIo, TokioTimer},
+    server::graceful::GracefulShutdown,
+    service::TowerToHyperService,
+};
 use std::{
+    future::Future,
     io,
-    net::SocketAddr,
-    pin::Pin,
+    pin::{Pin, pin},
     sync::Arc,
     task::{Context, Poll, ready},
     time::Duration,
@@ -13,65 +20,91 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
-    sync::{OwnedSemaphorePermit, Semaphore},
-    time::{Instant, Sleep, sleep},
+    sync::Semaphore,
+    time::{Sleep, sleep},
 };
 
-/// Longer than any answer takes; an event stream says something sooner.
-const SILENCE: Duration = Duration::from_secs(75);
+/// For a request's head to come whole, from the connection's start or the
+/// answer before it.
+const ASKING: Duration = Duration::from_secs(15);
+/// For a client to take any more of its answer.
+const TAKING: Duration = Duration::from_secs(75);
 
-pub struct Bounded {
+/// Serves `app` until `stopped`, and then the requests under way.
+pub async fn serve(
     listener: TcpListener,
-    slots: Arc<Semaphore>,
-    silence: Duration,
+    app: Router,
+    connections: usize,
+    stopped: impl Future<Output = ()>,
+) -> io::Result<()> {
+    serve_within(listener, app, connections, stopped, ASKING).await
 }
-impl Bounded {
-    pub fn new(listener: TcpListener, connections: usize) -> Self {
-        Self {
-            listener,
-            slots: Arc::new(Semaphore::new(connections)),
-            silence: SILENCE,
-        }
-    }
-}
-impl Listener for Bounded {
-    type Io = Connection;
-    type Addr = SocketAddr;
-    async fn accept(&mut self) -> (Connection, SocketAddr) {
-        // Those past the bound wait with the system.
-        let slot = self.slots.clone().acquire_owned().await;
-        let (stream, address) = Listener::accept(&mut self.listener).await;
-        let connection = Connection {
-            stream,
-            silence: self.silence,
-            closes: Box::pin(sleep(self.silence)),
-            _slot: slot.expect("never closed"),
+async fn serve_within(
+    listener: TcpListener,
+    app: Router,
+    connections: usize,
+    stopped: impl Future<Output = ()>,
+    asking: Duration,
+) -> io::Result<()> {
+    let slots = Arc::new(Semaphore::new(connections));
+    let under_way = GracefulShutdown::new();
+    let mut stopped = pin!(stopped);
+    loop {
+        let accepted = async {
+            // Those past the bound wait with the system.
+            let slot = slots.clone().acquire_owned().await;
+            (listener.accept().await, slot)
         };
-        (connection, address)
+        let (accepted, slot) = tokio::select! {
+            accepted = accepted => accepted,
+            () = &mut stopped => break,
+        };
+        let stream = match accepted {
+            Ok((stream, _)) => stream,
+            Err(_) => {
+                // One that went away, or no file left for it: not for long.
+                sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let connection = http1::Builder::new()
+            .timer(TokioTimer::new())
+            .header_read_timeout(asking)
+            .serve_connection(
+                TokioIo::new(Connection {
+                    stream,
+                    stalled: None,
+                }),
+                TowerToHyperService::new(app.clone()),
+            );
+        let connection = under_way.watch(connection);
+        tokio::spawn(async move {
+            let _slot = slot;
+            let _ = connection.await;
+        });
     }
-    fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.listener.local_addr()
-    }
+    drop(listener);
+    under_way.shutdown().await;
+    Ok(())
 }
-pub struct Connection {
+
+/// Ends once its client has taken nothing for too long.
+struct Connection {
     stream: TcpStream,
-    silence: Duration,
-    closes: Pin<Box<Sleep>>,
-    _slot: OwnedSemaphorePermit,
+    stalled: Option<Pin<Box<Sleep>>>,
 }
 impl Connection {
-    /// What the stream answered, or an error once it has been silent too long.
-    fn heard<T>(
+    fn taken(
         &mut self,
         context: &mut Context<'_>,
-        answer: Poll<io::Result<T>>,
-    ) -> Poll<io::Result<T>> {
+        answer: Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<usize>> {
         if answer.is_ready() {
-            let closes = Instant::now() + self.silence;
-            self.closes.as_mut().reset(closes);
+            self.stalled = None;
             return answer;
         }
-        ready!(self.closes.as_mut().poll(context));
+        let stalled = self.stalled.get_or_insert_with(|| Box::pin(sleep(TAKING)));
+        ready!(stalled.as_mut().poll(context));
         Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
     }
 }
@@ -81,8 +114,7 @@ impl AsyncRead for Connection {
         context: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let answer = Pin::new(&mut self.stream).poll_read(context, buffer);
-        self.heard(context, answer)
+        Pin::new(&mut self.stream).poll_read(context, buffer)
     }
 }
 impl AsyncWrite for Connection {
@@ -92,7 +124,7 @@ impl AsyncWrite for Connection {
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         let answer = Pin::new(&mut self.stream).poll_write(context, bytes);
-        self.heard(context, answer)
+        self.taken(context, answer)
     }
     fn poll_write_vectored(
         mut self: Pin<&mut Self>,
@@ -100,7 +132,7 @@ impl AsyncWrite for Connection {
         slices: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let answer = Pin::new(&mut self.stream).poll_write_vectored(context, slices);
-        self.heard(context, answer)
+        self.taken(context, answer)
     }
     fn is_write_vectored(&self) -> bool {
         self.stream.is_write_vectored()
@@ -147,29 +179,50 @@ pub fn raise_open_files() -> usize {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    #[tokio::test]
-    async fn silent_connections_do_not_keep_others_out() {
+    const SHORT: Duration = Duration::from_millis(500);
+    async fn listening(connections: usize) -> std::net::SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut listener = Bounded::new(listener, 2);
-        listener.silence = Duration::from_millis(600);
         let address = listener.local_addr().unwrap();
-        let app = axum::Router::new().fallback(|| async { "here" });
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let connect = || TcpStream::connect(address);
-        let ask = |mut stream: TcpStream| async move {
-            let request = b"GET / HTTP/1.1\r\nHost: l\r\nConnection: close\r\n\r\n";
-            stream.write_all(request).await.unwrap();
-            let mut answer = String::new();
-            stream.read_to_string(&mut answer).await.unwrap();
-            answer
-        };
-        let silent = [connect().await.unwrap(), connect().await.unwrap()];
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let mut waiting = tokio::spawn(ask(connect().await.unwrap()));
-        let early = tokio::time::timeout(Duration::from_millis(200), &mut waiting).await;
+        let app = Router::new().fallback(|request: axum::extract::Request| async move {
+            if request.uri().path() == "/slow" {
+                sleep(SHORT * 3).await;
+            }
+            "here"
+        });
+        let never = std::future::pending();
+        tokio::spawn(serve_within(listener, app, connections, never, SHORT));
+        address
+    }
+    async fn ask(stream: &mut TcpStream, path: &str) -> String {
+        let request = format!("GET {path} HTTP/1.1\r\nHost: l\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = vec![0; 1024];
+        let length = stream.read(&mut answer).await.unwrap();
+        String::from_utf8_lossy(&answer[..length]).into_owned()
+    }
+    #[tokio::test]
+    async fn connections_that_ask_nothing_do_not_keep_others_out() {
+        let address = listening(2).await;
+        // One sends its request a byte at a time, one has had its answer.
+        let mut dripping = TcpStream::connect(address).await.unwrap();
+        tokio::spawn(async move {
+            while dripping.write_all(b"G").await.is_ok() {
+                sleep(SHORT / 5).await;
+            }
+        });
+        let mut answered = TcpStream::connect(address).await.unwrap();
+        assert!(ask(&mut answered, "/").await.ends_with("here"));
+        let mut third = TcpStream::connect(address).await.unwrap();
+        let mut waiting = Box::pin(ask(&mut third, "/"));
+        let early = tokio::time::timeout(SHORT / 5, &mut waiting).await;
         assert!(early.is_err(), "no more than two at a time");
-        let answer = tokio::time::timeout(Duration::from_secs(5), waiting).await;
-        assert!(answer.unwrap().unwrap().ends_with("here"));
-        drop(silent);
+        let answer = tokio::time::timeout(SHORT * 10, waiting).await;
+        assert!(answer.unwrap().ends_with("here"));
+    }
+    #[tokio::test]
+    async fn an_answer_may_take_longer_than_asking_may() {
+        let address = listening(1).await;
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        assert!(ask(&mut stream, "/slow").await.ends_with("here"));
     }
 }

@@ -1017,6 +1017,8 @@ dependencies = [
  "fs2",
  "futures-util",
  "hex",
+ "hyper",
+ "hyper-util",
  "ivy",
  "ivy-core",
  "ivy-tally",

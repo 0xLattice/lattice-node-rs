@@ -768,17 +768,20 @@ fn a_child_chain_is_created_once_and_mined_when_it_is_hosted() {
     assert_eq!(status, 200, "{config}");
     let mined = |address: &str| {
         let (_, _, work) = call(root, address, "POST /mining/templates", "", "{}");
-        work.to_string().contains("Nexus/Alpha") || work.to_string().contains("\"Alpha\"")
+        let chains = work["chains"].as_array().unwrap();
+        chains
+            .iter()
+            .any(|c| c["chainPath"] == json!(["Nexus", "Alpha"]) && c["height"] == "0")
     };
-    println!(
-        "{}",
-        call(root, &address, "POST /mining/templates", "", "{}").2
-    );
     assert!(mined(&address), "its genesis is offered to miners");
     drop(process);
+    let journal = rusqlite::Connection::open(root.join("chains/Nexus/state.db")).unwrap();
+    journal.execute_batch("INSERT INTO accepted_blocks(chain_path,block_cid,admission_seq) VALUES('Nexus/Held','block',0)").unwrap();
+    drop(journal);
     let (_process, ready) = start(root);
-    assert!(
-        mined(ready["rpc"].as_str().unwrap()),
-        "also after a restart"
-    );
+    let address = ready["rpc"].as_str().unwrap();
+    assert!(mined(address), "also after a restart");
+    let held = json!({"path":"Nexus/Held","spec":spec}).to_string();
+    let (status, _, why) = call(root, address, "POST /chains", "", &held);
+    assert_eq!(status, 409, "unhosted, with its blocks still here: {why}");
 }

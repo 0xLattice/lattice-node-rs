@@ -255,19 +255,15 @@ impl Host {
         let spec: Option<ChainSpec> = push.spec.as_deref().map(decode).transpose()?;
         anyhow::ensure!(self.levels.get(&path).is_some(), "unknownChain");
         let cid = content_id(&block)?;
-        let parent = self.child_parent(&path)?;
-        self.levels.get_mut(&path).unwrap().queue_header(
+        self.submit_child(
+            &path,
             HeaderEntry {
                 block,
                 children: Some(children),
                 proofs: vec![],
                 spec,
             },
-            None,
-            Some(&parent),
-            now(),
         )?;
-        self.child_proofs(&path)?;
         let status = self.levels.get(&path).unwrap().header_status(&cid);
         Ok(json!({"blockCID":cid,"status":status}))
     }

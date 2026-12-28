@@ -27,7 +27,7 @@ struct Fixture {
     id: Option<PeerId>,
     /// What the node sent, in order, and is not taken yet.
     inbox: Vec<(Vec<String>, SyncMessage)>,
-    _dirs: [tempfile::TempDir; 2],
+    dirs: [tempfile::TempDir; 2],
 }
 impl Fixture {
     async fn new(children: &[Vec<String>]) -> Self {
@@ -35,9 +35,11 @@ impl Fixture {
             "../../lattice-rs/crates/lattice-validation/tests/genesis-swift.json"
         ))
         .unwrap();
+        // Its state is not empty: a child chain cannot start from an empty one.
+        let row = &rows[9];
         let entries: BTreeMap<String, Vec<u8>> =
-            serde_json::from_value(rows[0]["entries"].clone()).unwrap();
-        let genesis = rows[0]["cid"].as_str().unwrap().to_owned();
+            serde_json::from_value(row["entries"].clone()).unwrap();
+        let genesis = row["cid"].as_str().unwrap().to_owned();
         let verified = lattice_validation::validate_root_genesis(
             &Volume(Header::from_cid(&genesis).unwrap()),
             &entries,
@@ -87,7 +89,7 @@ impl Fixture {
             storage,
             id: None,
             inbox: vec![],
-            _dirs: dirs,
+            dirs,
         }
     }
     /// Lets both sides run for a while.
@@ -142,8 +144,12 @@ impl Fixture {
     }
     /// The blocks the node pushed unasked.
     fn pushed(&self) -> Vec<String> {
+        self.pushed_on(&nexus())
+    }
+    fn pushed_on(&self, chain: &[String]) -> Vec<String> {
         self.inbox
             .iter()
+            .filter(|(path, _)| path == chain)
             .filter_map(|(_, message)| match message {
                 SyncMessage::Stream(page) if page.request_id == 0 => Some(&page.entries),
                 _ => None,
@@ -289,6 +295,36 @@ async fn history_is_not_relayed_and_what_follows_is() {
     on.send_log(request, &[], false).await;
     on.run(Duration::from_millis(300)).await;
     assert_eq!(on.pushed(), [old_cid]);
+    on.stop().await;
+}
+
+/// The node finds the work of such a block in two ways: by the proof it mined,
+/// and from the parent block that carries it.
+#[tokio::test]
+async fn a_child_block_mined_here_is_relayed_before_any_log_is_read() {
+    let mut on = Fixture::new(&[alpha()]).await;
+    let spec = on.dirs[0].path().join("spec.json");
+    let written = json!({"maxNumberOfTransactionsPerBlock":1000,"maxStateGrowth":100000,
+        "maxBlockSize":1000000,"premine":0,"targetBlockTime":1000,"initialReward":10,
+        "halvingInterval":1000,"halfLife":120,"wasmPolicies":[]});
+    std::fs::write(&spec, written.to_string()).unwrap();
+    let hosted = json!({"hostChain":[format!("Nexus/Alpha={}", spec.display())]});
+    let handle = on.node.handle.clone();
+    let (code, answer) = handle.request("POST /hosted-chains", hosted).await.unwrap();
+    assert_eq!(code, 200, "{answer}");
+    on.asked_for_log(&nexus()).await;
+    on.subscribe(&alpha()).await;
+    let (work, mut block) = on.template(json!([])).await;
+    next_valid(&mut block);
+    on.mine(&work, &block).await;
+    on.run(Duration::from_millis(300)).await;
+    let child = on.status("Nexus%2FAlpha").await["tipCID"].clone();
+    let child = child.as_str().expect("it executed").to_owned();
+    assert_eq!(
+        on.pushed_on(&alpha()),
+        [child.clone(), child.clone()],
+        "block and proof"
+    );
     on.stop().await;
 }
 

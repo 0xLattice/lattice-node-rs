@@ -233,7 +233,7 @@ impl ChildChainCore {
                     }
                     let spec = self.tree.held_spec(&block.spec.0.raw_cid).cloned();
                     let mut turn =
-                        self.admit_header(&block, &children, spec.as_ref(), &proof, now)?;
+                        self.admit(&block, &children, spec.as_ref(), &proof, self.own, now)?;
                     self.proofs.proof_repaired(&child_cid);
                     if matches!(
                         self.bodies.awaiting_parent.get(&child_cid),
@@ -396,14 +396,14 @@ impl ChildChainCore {
                 });
                 let mut complete = true;
                 for (id, _) in proofs {
-                    // No announcer: mined here, or all of them left since. The
-                    // latter costs one early push.
+                    // No announcer: from here, or all of them left since. The latter
+                    // costs one early push.
                     match self.admit(
                         &header.block,
                         children,
                         header.spec.as_ref(),
                         &header.proofs[id],
-                        header.announcers.is_empty(),
+                        self.own || header.announcers.is_empty(),
                         now,
                     ) {
                         Ok(turn) => append(&mut effects, turn),

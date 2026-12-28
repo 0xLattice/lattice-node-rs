@@ -96,6 +96,20 @@ impl Host {
         self.queue.push_back(Work::Child(path.to_vec(), effects));
         self.child_proofs(path)
     }
+    /// A child block from this node: mined or authored here.
+    pub(super) fn submit_child(
+        &mut self,
+        path: &[String],
+        entry: HeaderEntry,
+    ) -> anyhow::Result<()> {
+        let parent = self.child_parent(path)?;
+        let level = self.levels.get_mut(path).unwrap();
+        level.set_own(true);
+        level.queue_header(entry, None, Some(&parent), now())?;
+        self.child_proofs(path)?;
+        self.levels.get_mut(path).unwrap().set_own(false);
+        Ok(())
+    }
     pub(super) fn child_proofs(&mut self, path: &[String]) -> anyhow::Result<()> {
         // Each check is the real verifier. Index results cannot mint facts and
         // completions still cross ChildChainCore's private admission boundary.
@@ -523,19 +537,15 @@ impl Host {
                 } else {
                     None
                 };
-                let parent = self.child_parent(&path)?;
-                self.levels.get_mut(&path).unwrap().queue_header(
+                self.submit_child(
+                    &path,
                     HeaderEntry {
                         block: block.clone(),
                         children: Some(child_index),
                         spec,
                         proofs: vec![proof.clone()],
                     },
-                    None,
-                    Some(&parent),
-                    now(),
                 )?;
-                self.child_proofs(&path)?;
                 if parent_path.len() == 1 {
                     durable.push((directory.clone(), header.0.raw_cid.clone()));
                 }

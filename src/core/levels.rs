@@ -35,6 +35,7 @@ pub struct ChildChainCore {
     bodies: BodyPipeline,
     body_window: usize,
     journal_log_id: String,
+    own: bool,
 }
 impl ChildChainCore {
     pub fn open(
@@ -118,7 +119,13 @@ impl ChildChainCore {
             bodies: Default::default(),
             body_window,
             journal_log_id,
+            own: false,
         })
+    }
+    /// While set, what this chain weighs comes from this node, by whichever way
+    /// its work is found: no peer has it yet, so it is pushed at once.
+    pub fn set_own(&mut self, own: bool) {
+        self.own = own;
     }
     /// Read-only operator status; does not confer proof or execution authority.
     pub fn header_status(&self, cid: &str) -> &'static str {

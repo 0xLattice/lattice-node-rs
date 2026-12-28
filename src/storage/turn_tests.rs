@@ -481,6 +481,94 @@ fn one_child_index_result_commits_unblocked_headers_proofs_and_cursor_together()
     child_event_atomic_fixture(true);
 }
 
+/// Before a chain has read a peer's whole log it pushes only what was mined
+/// here, and all of that: a further proof of a block it holds, and a block a
+/// peer had announced without one.
+#[test]
+fn every_share_mined_here_is_pushed_and_a_looked_up_one_is_not() {
+    use crate::core::{
+        chain::ChainEffects,
+        levels::ChildChainCore,
+        stream::{StreamConfig, SyncEffect},
+        sync::{HeaderEntry, PeerId, SyncMessage},
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let (storage, parent, _, _, carrier, child) = fixture(directory.path());
+    let mut next = child.clone();
+    next.parent = Some(Volume::new(child.clone()).unwrap());
+    next.height = 1;
+    next.timestamp = 2000;
+    next.prev_state = child.post_state.clone();
+    let share = |block: &Block, nonce: u64| {
+        let mut carrier = carrier.clone();
+        carrier.nonce += nonce;
+        let carried = Volume::new(block.clone()).unwrap();
+        carrier.children = Header::new(BTreeMap::from([("Alpha".into(), carried)])).unwrap();
+        let header = Volume::new(carrier).unwrap();
+        let volumes = lattice_cashew::volume::serialize_recursive(&header, &()).unwrap();
+        storage.cache_volumes("shares", &volumes).unwrap();
+        ChildBlockProof::generate(&header.0.raw_cid, "Alpha", storage.as_ref()).unwrap()
+    };
+    let entry = |block: &Block, proofs| HeaderEntry {
+        block: block.clone(),
+        children: block.children.node.as_deref().cloned(),
+        spec: block.spec.0.node.as_deref().cloned(),
+        proofs,
+    };
+    let path = vec!["Nexus".into(), "Alpha".into()];
+    let context = ChainRuntimeContext::new(path, None).unwrap();
+    let config = StreamConfig::default();
+    let mut core =
+        ChildChainCore::open(storage.clone(), context, &parent, vec![], "own", config, 8).unwrap();
+    let peer = PeerId {
+        key: "subscriber".into(),
+        session: 1,
+    };
+    core.peer_ready(peer.clone(), 3000);
+    let ask = SyncMessage::GetStream {
+        request_id: 1,
+        log_id: None,
+        after: 0,
+        own: "theirs".into(),
+    };
+    core.request(&peer, ask, 3000);
+    let pushed = |core: &mut ChildChainCore| {
+        let mut entries = 0;
+        for check in core.proof_work().checks {
+            let held = storage.journal().header(&check.key().child_cid).unwrap();
+            let done = check.run(held.as_ref().map(|(block, _)| block));
+            let effects: ChainEffects = storage
+                .fact_turn_or_join(|| core.proof_completed(done, 3000))
+                .unwrap();
+            for effect in effects.sync {
+                if let SyncEffect::Send(_, SyncMessage::Stream(page)) = effect {
+                    entries += page.entries.len();
+                }
+            }
+        }
+        entries
+    };
+    core.set_own(true);
+    core.queue_header(entry(&child, vec![share(&child, 0)]), None, None, 3000)
+        .unwrap();
+    assert_eq!(pushed(&mut core), 2, "the block and its proof");
+    core.queue_header(entry(&child, vec![share(&child, 1)]), None, None, 3000)
+        .unwrap();
+    assert_eq!(pushed(&mut core), 1, "another proof");
+    core.set_own(false);
+    let cid = content_id(&child).unwrap();
+    core.proofs_found(&cid, vec![share(&child, 2)]);
+    assert_eq!(pushed(&mut core), 0, "history");
+
+    core.evidence_changed(&[content_id(&next).unwrap()]);
+    core.queue_header(entry(&next, vec![]), Some(peer), None, 3000)
+        .unwrap();
+    assert_eq!(pushed(&mut core), 0);
+    core.set_own(true);
+    core.queue_header(entry(&next, vec![share(&next, 3)]), None, None, 3000)
+        .unwrap();
+    assert_eq!(pushed(&mut core), 2, "announced by a peer, mined here");
+}
 fn child_event_atomic_fixture(via_index: bool) {
     let mut formal_rows = vec![];
     use crate::core::{

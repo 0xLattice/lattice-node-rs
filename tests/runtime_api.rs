@@ -344,3 +344,28 @@ async fn many_volumes_come_in_one_answer_with_what_is_missing_left_out() {
     }
     task.abort();
 }
+/// The chains a request hosts name files beside them: from another machine
+/// that would read this one's disk.
+#[tokio::test]
+async fn hosting_by_file_never_comes_from_another_machine() {
+    let temp = tempfile::tempdir().unwrap();
+    let tokens = lattice_node::runtime::tokens::Tokens::load(&temp.path().join("tokens")).unwrap();
+    let made = tokens
+        .create(&json!({"name":"ops","role":"admin"}))
+        .unwrap();
+    let auth = format!(
+        "Authorization: Bearer {}\r\n",
+        made["token"].as_str().unwrap()
+    );
+    let backend = Arc::new(Backend(AtomicUsize::new(0)));
+    let app = api::remote_router(backend.clone(), Arc::new(tokens), BTreeSet::new());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let body = r#"{"hostChain":["Nexus/A=/etc/passwd"]}"#;
+    let answer = call(addr, &request("POST", "/hosted-chains", &auth, body)).await;
+    assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+    assert_eq!(backend.0.load(Ordering::SeqCst), 0);
+    let answer = call(addr, &request("GET", "/hosted-chains", &auth, "")).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+}

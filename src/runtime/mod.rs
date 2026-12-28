@@ -13,6 +13,7 @@ pub mod serving;
 
 pub mod lifecycle;
 pub mod merged_template;
+pub mod tokens;
 
 pub mod hosted_config;
 

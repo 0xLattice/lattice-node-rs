@@ -34,9 +34,12 @@ pub enum Refusal {
     /// The file could not be written.
     Failed(String),
 }
-/// Which version of a fragment a change is for; without one, any.
+/// What a change must hold to.
 #[derive(Debug, Clone, Default)]
 pub struct Precondition {
+    /// It comes from another machine, and so may name no file on this one.
+    pub remote: bool,
+    /// Which version of the fragment it is for; without one, any.
     pub if_match: Option<String>,
     pub if_none_match: Option<String>,
 }
@@ -140,6 +143,13 @@ impl OperatorConfig {
             let wanted = MergedConfig::with(&config.layout.root, &name, layer)
                 .and_then(|merged| (config.plan)(&merged.topology).map(|_| merged))
                 .map_err(invalid)?;
+            if condition.remote
+                && wanted.topology.operator_tokens != state.wanted.topology.operator_tokens
+            {
+                return Err(Refusal::Invalid(
+                    "operatorTokens names a file: it is set beside the node".into(),
+                ));
+            }
             match bytes {
                 Some(bytes) => write_durably(&file, &bytes),
                 None => remove_durably(&file),

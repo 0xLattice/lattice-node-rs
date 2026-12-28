@@ -8,7 +8,7 @@ mod tree;
 pub use fragments::{BASE_NAME, FRAGMENTS_DIRECTORY, Layer, MergedConfig, valid_fragment_name};
 pub use layout::{Hosting, Layout};
 pub(crate) use replace::replace;
-pub use replace::{remove_durably, write_durably};
+pub use replace::{remove_durably, write_durably, write_private};
 pub use tree::{ChainSettings, HostedChain, HostedTree};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -133,6 +133,13 @@ fn host_port(value: &str) -> Option<(String, u16)> {
     (!host.is_empty()).then(|| (host.into(), port))
 }
 
+/// Where `operatorListen` says to listen.
+pub fn operator_address(value: &str) -> Result<(String, u16)> {
+    host_port(value)
+        .filter(|(host, _)| host == "localhost" || host.parse::<std::net::IpAddr>().is_ok())
+        .context("operatorListen must be address:port, the address an IPv4 or IPv6 literal ([::1]:8090) or localhost")
+}
+
 impl Topology {
     /// The object's settings, refusing a key this node does not know.
     fn read(mut object: Map<String, Value>) -> Result<Self> {
@@ -211,11 +218,7 @@ impl Topology {
             "operatorListen and operatorTokens go together"
         );
         if let Some(listen) = &self.operator_listen {
-            let (_, port) = host_port(listen)
-                .filter(|(host, _)| {
-                    host == "localhost" || host.parse::<std::net::IpAddr>().is_ok()
-                })
-                .context("operatorListen must be address:port, the address an IPv4 or IPv6 literal ([::1]:8090) or localhost")?;
+            let (_, port) = operator_address(listen)?;
             ensure!(
                 !ports.contains(&port),
                 "operatorListen must use a port of its own, not one of listen, rpc, publicRead or webSocket"
@@ -283,10 +286,6 @@ impl Topology {
             (
                 self.web_socket_url.is_some(),
                 "webSocketURL: this node does not advertise one",
-            ),
-            (
-                self.operator_listen.is_some(),
-                "operatorListen: this node has no remote operator listener",
             ),
             (
                 self.public_read_rate.is_some() || self.public_read_expensive_rate.is_some(),

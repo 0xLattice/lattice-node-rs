@@ -3,20 +3,42 @@ use std::{io, io::Write, path::Path};
 
 /// Writes a file of the host's settings, making its directory if need be.
 pub fn write_durably(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write(path, bytes, |staged| {
+        let file = std::fs::File::create(staged)?;
+        // One kept from other users stays so.
+        #[cfg(unix)]
+        if let Ok(old) = std::fs::metadata(path) {
+            file.set_permissions(old.permissions())?;
+        }
+        Ok(file)
+    })
+}
+/// The same for a file only its owner may read, whatever it was before.
+pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write(path, bytes, |staged| {
+        // Left by a crash, it may be anyone's to read.
+        if let Err(error) = std::fs::remove_file(staged)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error);
+        }
+        crate::private_file::create(staged)
+    })
+}
+fn write(
+    path: &Path,
+    bytes: &[u8],
+    create: impl FnOnce(&Path) -> io::Result<std::fs::File>,
+) -> io::Result<()> {
     let directory = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(directory)?;
     // Hidden, so that one left by a crash is not taken for a fragment.
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let staged = directory.join(format!(".{name}.new"));
-    let mut file = std::fs::File::create(&staged)?;
+    let mut file = create(&staged)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
-    // One kept from other users stays so.
-    #[cfg(unix)]
-    if let Ok(old) = std::fs::metadata(path) {
-        std::fs::set_permissions(&staged, old.permissions())?;
-    }
     replace(&staged, path)
 }
 pub fn remove_durably(path: &Path) -> io::Result<()> {

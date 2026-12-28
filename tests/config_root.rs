@@ -45,9 +45,16 @@ fn call(
     body: &str,
 ) -> (u16, String, Value) {
     let cookie = std::fs::read_to_string(root.join("chains/Nexus/.cookie")).unwrap();
+    let login = format!(
+        "Authorization: Basic {}\r\n{headers}",
+        STANDARD.encode(cookie)
+    );
+    send(address, request, &login, body)
+}
+fn send(address: &str, request: &str, headers: &str, body: &str) -> (u16, String, Value) {
     let mut stream = TcpStream::connect(address).unwrap();
-    let (auth, length) = (STANDARD.encode(cookie), body.len());
-    write!(stream, "{request} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Basic {auth}\r\nContent-Length: {length}\r\n{headers}\r\n{body}").unwrap();
+    let length = body.len();
+    write!(stream, "{request} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {length}\r\n{headers}\r\n{body}").unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
     let (headers, body) = response.split_once("\r\n\r\n").unwrap();
@@ -484,4 +491,130 @@ fn a_wipe_that_could_not_be_recorded_wipes_nothing() {
     std::fs::set_permissions(&run, PermissionsExt::from_mode(0o700)).unwrap();
     assert_eq!(status, 500, "{answer}");
     assert!(!run.join("wipe-requested").exists());
+}
+#[test]
+fn another_machine_reaches_the_node_with_a_token_and_only_as_far_as_it_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let [listen, rpc, remote] = free_ports();
+    write(
+        root,
+        "lattice.json",
+        json!({"listen":listen,"rpc":rpc,"peers":[],"webSocket":0,
+        "operatorListen":format!("127.0.0.1:{remote}"),"operatorTokens":"tokens.json",
+        "operatorAllowedOrigins":["https://dash.example"]}),
+    );
+    let (process, ready) = start(root);
+    let local = ready["rpc"].as_str().unwrap().to_owned();
+    let remote = ready["operator"].as_str().unwrap().to_owned();
+    let make = |wanted: Value| {
+        let (status, _, answer) = call(root, &local, "POST /tokens", "", &wanted.to_string());
+        (
+            status,
+            answer["token"].as_str().unwrap_or_default().to_owned(),
+        )
+    };
+    let ask = |token: &str, request: &str, body: &str| {
+        send(
+            &remote,
+            request,
+            &format!("Authorization: Bearer {token}\r\n"),
+            body,
+        )
+        .0
+    };
+
+    let (status, admin) = make(json!({"name":"ops","role":"admin"}));
+    assert_eq!(status, 200);
+    let (_, read) = make(json!({"name":"dash","role":"read"}));
+    let (_, seller) = make(json!({"name":"seller","routes":["PUT /config/fragments/market"]}));
+    assert_eq!(make(json!({"name":"ops","role":"read"})).0, 409);
+    for wrong in [
+        json!({"name":"a"}),
+        json!({"name":"a","role":"owner"}),
+        json!({"name":"a","role":"read","routes":[]}),
+        json!({"name":"a/b","role":"read"}),
+        json!({"name":"a","routes":["config"]}),
+    ] {
+        assert_eq!(make(wrong.clone()).0, 400, "{wrong}");
+    }
+
+    // Neither listener takes the other's credential.
+    let cookie = std::fs::read_to_string(root.join("chains/Nexus/.cookie")).unwrap();
+    let secret = cookie.split_once(':').unwrap().1;
+    assert_eq!(ask(secret, "GET /status", ""), 401);
+    assert_eq!(call(root, &remote, "GET /status", "", "").0, 401);
+    assert_eq!(send(&remote, "GET /health", "", "").0, 401);
+    let bearer = format!("Authorization: Bearer {admin}\r\n");
+    assert_eq!(send(&local, "GET /status", &bearer, "").0, 401);
+
+    assert_eq!(ask(&read, "GET /health", ""), 200);
+    assert_eq!(ask(&read, "GET /config", ""), 200);
+    assert_eq!(ask(&read, "GET /tokens", ""), 403);
+    assert_eq!(ask(&read, "POST /stop", ""), 403);
+    assert_eq!(
+        ask(
+            &seller,
+            "PUT /config/fragments/market",
+            r#"{"minRelayFee":3}"#
+        ),
+        200
+    );
+    assert_eq!(
+        ask(
+            &seller,
+            "PUT /config/fragments/other",
+            r#"{"minRelayFee":3}"#
+        ),
+        403
+    );
+    assert_eq!(ask(&seller, "GET /config", ""), 403);
+    let who = send(
+        &remote,
+        "GET /whoami",
+        &format!("Authorization: Bearer {seller}\r\n"),
+        "",
+    )
+    .2;
+    assert_eq!(
+        who,
+        json!({"name":"seller","routes":["PUT /config/fragments/market"]})
+    );
+
+    // It names no file on the node's disk, whoever asks.
+    let elsewhere = r#"{"operatorTokens":"other.json"}"#;
+    assert_eq!(ask(&admin, "PUT /config/fragments/market", elsewhere), 400);
+    let origin = |origin: &str| {
+        let headers = format!("{bearer}Origin: {origin}\r\n");
+        send(&remote, "GET /status", &headers, "")
+    };
+    assert_eq!(origin("https://evil.example").0, 403);
+    let (status, headers, _) = origin("https://dash.example");
+    assert!(status == 200 && headers.contains("access-control-allow-origin"));
+
+    assert_eq!(ask(&admin, "DELETE /tokens/dash", ""), 200);
+    assert_eq!(
+        ask(&read, "GET /status", ""),
+        401,
+        "from the next request on"
+    );
+    let file = root.join("tokens.json");
+    let held = std::fs::read_to_string(&file).unwrap();
+    assert!(!held.contains(&admin) && !held.contains("dash"), "{held}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    drop(process);
+    let (process, _) = start(root);
+    assert_eq!(ask(&admin, "GET /status", ""), 200, "kept over a restart");
+    drop(process);
+    std::fs::write(&file, "[{}]").unwrap();
+    let (status, said) = refused(root);
+    assert!(
+        status == 78 && said.contains("tokens.json"),
+        "{status} {said}"
+    );
 }

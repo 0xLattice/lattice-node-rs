@@ -41,6 +41,37 @@ The operator API reads and changes the settings of a node started with
 
 `POST /hosted-chains` answers 409 here: the files say what is hosted.
 
+## From another machine
+
+`operatorListen` (`address:port`) opens the operator API to other machines and
+`operatorTokens` names the file of its tokens. Both or neither; off by
+default. With `--config` the keys are the same.
+
+- **It is plain HTTP.** Put it on a private network or behind a proxy that
+  adds TLS, never on a public address by itself.
+- **Every request carries a token,** `/health` too: `Authorization: Bearer
+  <token>`. The node's cookie is not one here, and a token is not one on the
+  loopback API.
+- **A token has a role or a list of routes.** `admin` may use every route,
+  `read` every GET except `/tokens`. A list names each route as `METHOD
+  /path`, with a parameter in braces (`GET /fetch/{cid}`) or one path of it
+  (`PUT /config/fragments/market`). Only `admin` reaches `/tokens`. Anything
+  else is 403.
+- **No request names a file on the node's disk.** A change of `operatorTokens`
+  is 400, and `POST /hosted-chains` 403.
+- **Browsers** need their origin in `operatorAllowedOrigins`, and a token.
+
+| Route | What it does |
+|---|---|
+| `GET /whoami` | The caller's own token: its name, and its role or routes |
+| `GET /tokens` | Every token, without its secret |
+| `POST /tokens` | Makes one: `{"name": "dash", "role": "read"}`, or `routes` in place of `role`. The answer's `token` is shown this once |
+| `DELETE /tokens/{name}` | Revokes one, from the next request on |
+
+The first token is made beside the node, with its cookie. The file holds each
+token's SHA-256, only its owner may read it, and the Swift node reads the same
+file. One edited by hand is read at the next start.
+
 ## What has no effect
 
 What this node reads and does not act on is said at start:
@@ -49,8 +80,6 @@ What this node reads and does not act on is said at start:
   chain's tip only, as `state: tip` did.
 - `connectBatch`: each block is committed by itself.
 - `webSocketURL`: none is advertised.
-- `operatorListen`, `operatorTokens`, `operatorAllowedOrigins`: there is no
-  remote operator listener.
 
 `externalAddress` must be an IP address here.
 

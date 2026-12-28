@@ -3,7 +3,9 @@ use anyhow::{Context, bail};
 mod identity;
 use ivy_core::PeerEndpoint;
 use lattice_cashew::SerializedVolume;
-use lattice_node::config::{Layout, MergedConfig, NEXUS, Topology, peer_endpoint};
+use lattice_node::config::{
+    Layout, MergedConfig, NEXUS, Topology, operator_address, peer_endpoint,
+};
 use lattice_node::runtime::{
     api::{self, Cookie, RpcBackend, RpcFuture},
     host::{
@@ -13,6 +15,7 @@ use lattice_node::runtime::{
     lifecycle::{EXIT_RESTART, Ending, Lifecycle, perform_requested_wipe},
     nexus,
     operator_config::OperatorConfig,
+    tokens::Tokens,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -72,6 +75,14 @@ struct Config {
     public_read_rates: lattice_node::runtime::public_rate::RateLimits,
     #[serde(default)]
     allowed_origins: BTreeSet<String>,
+    /// A listener for operators on other machines, `address:port`, with the
+    /// file of its tokens.
+    #[serde(default)]
+    operator_listen: Option<String>,
+    #[serde(default)]
+    operator_tokens: Option<PathBuf>,
+    #[serde(default)]
+    operator_allowed_origins: BTreeSet<String>,
     /// With none of these three, the public chain's own seeds; an empty list
     /// means no peers.
     #[serde(default)]
@@ -138,6 +149,13 @@ impl Config {
         rates.listener = settings.public_read_max_rate.unwrap_or(rates.listener);
         rates.submit = settings.public_submit_rate.unwrap_or(rates.submit);
         config.allowed_origins = settings.rpc_allowed_origins.into_iter().flatten().collect();
+        config.operator_listen = settings.operator_listen;
+        config.operator_tokens = settings.operator_tokens.map(PathBuf::from);
+        config.operator_allowed_origins = settings
+            .operator_allowed_origins
+            .into_iter()
+            .flatten()
+            .collect();
         config.min_relay_fee = settings.min_relay_fee.unwrap_or(config.min_relay_fee);
         config.serving_max_concurrent = settings.serving_max_concurrent;
         config.serving_max_in_flight_volume_bytes = settings.serving_max_in_flight_volume_bytes;
@@ -212,15 +230,25 @@ impl Config {
             "chainPeer": self.chain_peer,
             "policyModule": self.policy_module.iter().map(|p|resolve(base,p)).collect::<Vec<_>>()
         });
-        let mut overlay = overlay_config(
-            self.web_socket_port,
-            &[Some(self.listen), Some(self.rpc), self.public_read]
-                .into_iter()
-                .flatten()
-                .map(|address| address.port())
-                .collect::<Vec<_>>(),
-            self.external_address,
-        )?;
+        let mut taken: Vec<_> = [Some(self.listen), Some(self.rpc), self.public_read]
+            .into_iter()
+            .flatten()
+            .map(|address| address.port())
+            .collect();
+        let operator = match (&self.operator_listen, &self.operator_tokens) {
+            (Some(listen), Some(file)) => {
+                let address = operator_address(listen)?;
+                if taken.contains(&address.1) {
+                    bail!("operatorListen must use a port of its own");
+                }
+                taken.push(address.1);
+                Some((address, Tokens::load(&resolve(base, file))?))
+            }
+            (None, None) if self.operator_allowed_origins.is_empty() => None,
+            (None, None) => bail!("operatorAllowedOrigins requires operatorListen"),
+            _ => bail!("operatorListen and operatorTokens go together"),
+        };
+        let mut overlay = overlay_config(self.web_socket_port, &taken, self.external_address)?;
         let finality = FinalityWindows::new(self.finality_window, self.finality_windows.clone())?;
         if let Some(value) = self.serving_max_concurrent {
             overlay.resources.serving_max_concurrent = value;
@@ -237,6 +265,7 @@ impl Config {
             hosting,
             overlay,
             finality,
+            operator,
         })
     }
 }
@@ -245,6 +274,8 @@ struct Plan {
     hosting: Value,
     overlay: lattice_node::runtime::network::OverlayConfig,
     finality: FinalityWindows,
+    /// The remote operator listener's address and tokens.
+    operator: Option<((String, u16), Tokens)>,
 }
 fn overlay_config(
     port: Option<u16>,
@@ -316,8 +347,12 @@ struct Backend(
     Arc<Lifecycle>,
     Option<Arc<OperatorConfig>>,
     PathBuf,
+    Option<Arc<Tokens>>,
 );
 impl RpcBackend for Backend {
+    fn tokens(&self) -> Option<Arc<Tokens>> {
+        self.5.clone()
+    }
     fn config(&self) -> Option<Arc<OperatorConfig>> {
         self.3.clone()
     }
@@ -575,6 +610,15 @@ async fn run(
             Some(address) => Some(tokio::net::TcpListener::bind(address).await?),
             None => None,
         };
+        let operator = match plan.operator {
+            Some(((host, port), tokens)) => {
+                let listener = tokio::net::TcpListener::bind((host.as_str(), port))
+                    .await
+                    .context("operatorListen")?;
+                Some((listener, Arc::new(tokens)))
+            }
+            None => None,
+        };
         let listener = tokio::net::TcpListener::bind(config.rpc).await?;
         let address = listener.local_addr()?;
         let cookie_path = config
@@ -582,10 +626,10 @@ async fn run(
             .map(|p| resolve(base, &p))
             .unwrap_or_else(|| directory.join(".cookie"));
         let cookie = Arc::new(Cookie::create(&cookie_path, config.allowed_origins)?);
-        Ok::<_, anyhow::Error>((listener, address, cookie, public_listener))
+        Ok::<_, anyhow::Error>((listener, address, cookie, public_listener, operator))
     }
     .await;
-    let (listener, address, cookie, public_listener) = match setup {
+    let (listener, address, cookie, public_listener, operator) = match setup {
         Ok(v) => v,
         Err(error) => {
             let _ = host.handle.shutdown().await;
@@ -594,90 +638,80 @@ async fn run(
         }
     };
     let lifecycle = Arc::new(Lifecycle::default());
-    let app = api::router(
+    let backend = |config, tokens| {
         Arc::new(Backend(
             host.handle.clone(),
             process_start_time,
             lifecycle.clone(),
-            owned,
+            config,
             directory.clone(),
-        )),
-        cookie.clone(),
-    );
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let mut server = tokio::spawn(async move {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async {
-                let _ = stopped.await;
-            })
-            .await
-    });
-    let public_address = public_listener
-        .as_ref()
-        .map(|listener| listener.local_addr())
-        .transpose()?;
-    let public_app = lattice_node::runtime::public_api::router_with_fetch_budget(
-        Arc::new(Backend(
-            host.handle.clone(),
-            process_start_time,
-            lifecycle.clone(),
-            None,
-            directory.clone(),
-        )),
-        config.public_read_rates,
-        config.public_submit,
-        config.public_read_fetches,
-        serving_in_flight_bytes,
-    )?;
-    let (public_stop, public_stopped) = tokio::sync::oneshot::channel::<()>();
-    let mut public_server = tokio::spawn(async move {
-        if let Some(listener) = public_listener {
-            axum::serve(listener, public_app.into_make_service())
-                .with_graceful_shutdown(async {
-                    let _ = public_stopped.await;
+            tokens,
+        ))
+    };
+    let tokens = operator.as_ref().map(|(_, tokens)| tokens.clone());
+    let operators = backend(owned, tokens);
+    let mut apps = vec![(listener, api::router(operators.clone(), cookie.clone()))];
+    let (mut public_address, mut operator_address) = (None, None);
+    if let Some((listener, tokens)) = operator {
+        operator_address = Some(listener.local_addr()?.to_string());
+        let origins = config.operator_allowed_origins;
+        apps.push((listener, api::remote_router(operators, tokens, origins)));
+    }
+    if let Some(listener) = public_listener {
+        public_address = Some(listener.local_addr()?.to_string());
+        let app = lattice_node::runtime::public_api::router_with_fetch_budget(
+            backend(None, None),
+            config.public_read_rates,
+            config.public_submit,
+            config.public_read_fetches,
+            serving_in_flight_bytes,
+        )?;
+        apps.push((listener, app));
+    }
+    let (stop, _) = tokio::sync::watch::channel(false);
+    let mut servers = tokio::task::JoinSet::new();
+    for (listener, app) in apps {
+        let mut stopped = stop.subscribe();
+        servers.spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stopped.wait_for(|stopped| *stopped).await;
                 })
                 .await
-        } else {
-            let _ = public_stopped.await;
-            Ok(())
-        }
-    });
+        });
+    }
     println!(
         "{}",
-        serde_json::json!({"event":"ready","rpc":address.to_string(),"overlay":host.overlay_addr.to_string(),"webSocket":host.websocket_addr.map(|a| a.to_string()),"publicKey":host.public_key,"publicRead":public_address.map(|a|a.to_string())})
+        serde_json::json!({"event":"ready","rpc":address.to_string(),"overlay":host.overlay_addr.to_string(),"webSocket":host.websocket_addr.map(|a| a.to_string()),"publicKey":host.public_key,"publicRead":public_address,"operator":operator_address})
     );
     enum End {
         Signal(anyhow::Result<()>),
         Host(Result<anyhow::Result<()>, tokio::task::JoinError>),
         Http(Result<std::io::Result<()>, tokio::task::JoinError>),
-        PublicHttp(Result<std::io::Result<()>, tokio::task::JoinError>),
     }
-    let end = tokio::select! {r=stop_signal()=>End::Signal(r),_=lifecycle.begun()=>End::Signal(Ok(())),r=&mut host.task=>End::Host(r),r=&mut server=>End::Http(r),r=&mut public_server=>End::PublicHttp(r)};
+    let end = tokio::select! {r=stop_signal()=>End::Signal(r),_=lifecycle.begun()=>End::Signal(Ok(())),r=&mut host.task=>End::Host(r),Some(r)=servers.join_next()=>End::Http(r)};
     // However it ends, nothing asked for from here on is taken.
     let _ = lifecycle.ask(Ending::Stop, || Ok(()));
-    let _ = stop.send(());
-    let _ = public_stop.send(());
+    let _ = stop.send(true);
     let _ = host.handle.shutdown().await;
     if !matches!(&end, End::Host(_)) {
         host.task.await??;
     }
     // Answers on their way are sent. A client that stalls holds up no more.
-    let deadline = tokio::time::Instant::now() + LAST_ANSWERS;
-    if !matches!(&end, End::Http(_))
-        && let Ok(ended) = tokio::time::timeout_at(deadline, server).await
-    {
-        ended??;
-    }
-    if !matches!(&end, End::PublicHttp(_))
-        && let Ok(ended) = tokio::time::timeout_at(deadline, public_server).await
-    {
-        ended??;
+    let answered = async {
+        while let Some(ended) = servers.join_next().await {
+            ended??;
+        }
+        anyhow::Ok(())
+    };
+    if let Ok(answered) = tokio::time::timeout(LAST_ANSWERS, answered).await {
+        answered?;
     }
     drop(cookie);
     match end {
         End::Signal(r) => r?,
         End::Host(r) => r??,
-        End::Http(r) | End::PublicHttp(r) => r??,
+        End::Http(r) => r??,
     }
     Ok(match lifecycle.asked() {
         Some(Ending::Restart) => ExitCode::from(EXIT_RESTART),

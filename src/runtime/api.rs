@@ -1,7 +1,9 @@
-//! Cookie-authenticated loopback RPC. All non-health routes require the cookie;
-//! browser origins are rejected unless explicitly listed by the operator.
+//! The operator API: on loopback for whoever can read the node's cookie, and
+//! on the remote listener for whoever holds one of its tokens. Browser origins
+//! are rejected unless explicitly listed by the operator.
 use super::lifecycle::{self, Ending, Lifecycle};
 use super::operator_config::{OperatorConfig, Precondition, Refusal};
+use super::tokens::{self, Tokens};
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -52,6 +54,10 @@ pub trait RpcBackend: Send + Sync + 'static {
     }
     /// What ends the node; None where it cannot be asked to.
     fn lifecycle(&self) -> Option<Arc<Lifecycle>> {
+        None
+    }
+    /// The remote listener's tokens; None where the node has no such file.
+    fn tokens(&self) -> Option<Arc<Tokens>> {
         None
     }
     /// Where the node keeps its storage.
@@ -139,16 +145,33 @@ impl Drop for Cookie {
         }
     }
 }
+/// Who may use a listener.
+#[derive(Clone)]
+enum Access {
+    Loopback(Arc<Cookie>),
+    Remote(Arc<Tokens>, Arc<BTreeSet<String>>),
+}
 #[derive(Clone)]
 struct ApiState {
     backend: Arc<dyn RpcBackend>,
-    cookie: Arc<Cookie>,
+    access: Access,
     slots: Arc<Semaphore>,
 }
 pub fn router(backend: Arc<dyn RpcBackend>, cookie: Arc<Cookie>) -> Router {
+    listener(backend, Access::Loopback(cookie))
+}
+/// The same routes for other machines, each request with a token.
+pub fn remote_router(
+    backend: Arc<dyn RpcBackend>,
+    tokens: Arc<Tokens>,
+    allowed_origins: BTreeSet<String>,
+) -> Router {
+    listener(backend, Access::Remote(tokens, Arc::new(allowed_origins)))
+}
+fn listener(backend: Arc<dyn RpcBackend>, access: Access) -> Router {
     Router::new().fallback(any(dispatch)).with_state(ApiState {
         backend,
-        cookie,
+        access,
         slots: Arc::new(Semaphore::new(64)),
     })
 }
@@ -157,11 +180,14 @@ pub(super) fn error(status: StatusCode, message: &str) -> Response {
 }
 async fn dispatch(State(state): State<ApiState>, request: Request) -> Response {
     let origin = request.headers().get("origin").cloned();
-    if origin.as_ref().is_some_and(|o| {
-        o.to_str()
-            .ok()
-            .is_none_or(|o| !state.cookie.allowed_origins.contains(o))
-    }) {
+    let allowed_origins = match &state.access {
+        Access::Loopback(cookie) => &cookie.allowed_origins,
+        Access::Remote(_, origins) => origins,
+    };
+    if origin
+        .as_ref()
+        .is_some_and(|o| o.to_str().ok().is_none_or(|o| !allowed_origins.contains(o)))
+    {
         return error(StatusCode::FORBIDDEN, "origin not allowed on operator RPC");
     }
     let mut response = if origin.is_some() && request.method() == Method::OPTIONS {
@@ -198,7 +224,39 @@ async fn dispatch(State(state): State<ApiState>, request: Request) -> Response {
 async fn authorized(state: &ApiState, request: Request) -> Response {
     let path = request.uri().path().to_owned();
     let method = request.method().clone();
-    if path == "/health" && (method == Method::GET || method == Method::HEAD) {
+    let health = path == "/health" && (method == Method::GET || method == Method::HEAD);
+    let remote = matches!(state.access, Access::Remote(..));
+    let mut credentials = request.headers().get_all("authorization").iter();
+    let credential = match (credentials.next(), credentials.next()) {
+        (Some(only), None) => only.to_str().ok(),
+        _ => None,
+    };
+    // Who the caller is, so a client offers only what its credential may do.
+    let caller = match &state.access {
+        Access::Loopback(cookie) if health || cookie.accepts(credential) => {
+            json!({"name":"cookie","role":"admin"})
+        }
+        Access::Loopback(_) => {
+            return error(
+                StatusCode::UNAUTHORIZED,
+                "operator RPC requires the node's cookie",
+            );
+        }
+        Access::Remote(tokens, _) => {
+            let Some(token) = credential.and_then(|value| tokens.named_by(value)) else {
+                return error(
+                    StatusCode::UNAUTHORIZED,
+                    "the operator listener requires a bearer token",
+                );
+            };
+            if !token.allows(method.as_str(), &path) {
+                let why = format!("token {} may not use {method} {path}", token.name);
+                return error(StatusCode::FORBIDDEN, &why);
+            }
+            token.describe()
+        }
+    };
+    if health {
         let route = request
             .uri()
             .query()
@@ -209,19 +267,6 @@ async fn authorized(state: &ApiState, request: Request) -> Response {
             *response.body_mut() = Body::empty();
         }
         return response;
-    }
-    if request.headers().get_all("authorization").iter().count() != 1
-        || !state.cookie.accepts(
-            request
-                .headers()
-                .get("authorization")
-                .and_then(|v| v.to_str().ok()),
-        )
-    {
-        return error(
-            StatusCode::UNAUTHORIZED,
-            "operator RPC requires the node's cookie",
-        );
     }
     if path == "/mining/events"
         && method == Method::GET
@@ -234,9 +279,17 @@ async fn authorized(state: &ApiState, request: Request) -> Response {
             .keep_alive(KeepAlive::new().text("keepalive"))
             .into_response();
     }
-    // Who the caller is, so a client offers only what its credential may do.
     if path == "/whoami" && method == Method::GET {
-        return axum::Json(json!({"name":"cookie","role":"admin"})).into_response();
+        return axum::Json(caller).into_response();
+    }
+    if path == "/tokens" || path.starts_with("/tokens/") {
+        let Some(tokens) = state.backend.tokens() else {
+            return error(
+                StatusCode::CONFLICT,
+                "no operator token file: set operatorListen and operatorTokens, then restart",
+            );
+        };
+        return manage(tokens, &path, request).await;
     }
     if ["/stop", "/restart", "/wipe"].contains(&path.as_str()) {
         if method != Method::POST {
@@ -267,7 +320,7 @@ async fn authorized(state: &ApiState, request: Request) -> Response {
                 "this node was not started with --root: its configuration is the file it was given",
             );
         };
-        return configuration(&config, &path, request).await;
+        return configuration(&config, &path, request, remote).await;
     }
     if path == "/hosted-chains"
         && let Some(config) = config
@@ -280,7 +333,60 @@ async fn authorized(state: &ApiState, request: Request) -> Response {
             "the hosted chains are the configuration's: change a fragment's hostedChains",
         );
     }
+    if remote && path == "/hosted-chains" && method == Method::POST {
+        return error(
+            StatusCode::FORBIDDEN,
+            "this names files on the node's disk: it is sent beside the node",
+        );
+    }
     serve(&state.backend, &state.slots, request).await
+}
+/// A request's body, or why there is none.
+async fn body(
+    request: Request,
+    maximum: usize,
+) -> Result<axum::body::Bytes, (StatusCode, &'static str)> {
+    let bytes = to_bytes(request.into_body(), maximum);
+    match tokio::time::timeout(Duration::from_secs(15), bytes).await {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(_)) => Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request body exceeds route limit",
+        )),
+        Err(_) => Err((StatusCode::REQUEST_TIMEOUT, "request body timed out")),
+    }
+}
+/// Lists, makes and revokes tokens.
+async fn manage(tokens: Arc<Tokens>, path: &str, request: Request) -> Response {
+    let name = path.strip_prefix("/tokens/").map(str::to_owned);
+    let method = request.method().clone();
+    let changed = match (name, method) {
+        (None, Method::GET | Method::HEAD) => Ok(tokens.list()),
+        (None, Method::POST) => {
+            let bytes = match body(request, 1 << 20).await {
+                Ok(bytes) => bytes,
+                Err((status, why)) => return error(status, why),
+            };
+            let Ok(wanted) = serde_json::from_slice(&bytes) else {
+                return error(StatusCode::BAD_REQUEST, "invalid JSON");
+            };
+            tokens.create(&wanted)
+        }
+        (Some(name), Method::DELETE) => match tokens.revoke(&name) {
+            Ok(true) => Ok(tokens.list()),
+            Ok(false) => {
+                return error(StatusCode::NOT_FOUND, &format!("no token named {name}"));
+            }
+            Err(refusal) => Err(refusal),
+        },
+        _ => return error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
+    };
+    match changed {
+        Ok(value) => ([("cache-control", "no-store")], axum::Json(value)).into_response(),
+        Err(tokens::Refusal::Invalid(why)) => error(StatusCode::BAD_REQUEST, &why),
+        Err(tokens::Refusal::Exists(why)) => error(StatusCode::CONFLICT, &why),
+        Err(tokens::Refusal::Failed(why)) => error(StatusCode::INTERNAL_SERVER_ERROR, &why),
+    }
 }
 /// Answers a stop, a restart or a wipe, which begins once this is answered.
 fn end(backend: &Arc<dyn RpcBackend>, path: &str) -> Response {
@@ -319,7 +425,12 @@ fn end(backend: &Arc<dyn RpcBackend>, path: &str) -> Response {
         Err(why) => error(StatusCode::INTERNAL_SERVER_ERROR, &why.to_string()),
     }
 }
-async fn configuration(config: &Arc<OperatorConfig>, path: &str, request: Request) -> Response {
+async fn configuration(
+    config: &Arc<OperatorConfig>,
+    path: &str,
+    request: Request,
+    remote: bool,
+) -> Response {
     let answer = |result: Result<Value, Refusal>| match result {
         Ok(value) => bounded_json(StatusCode::OK, &value, 4 << 20),
         Err(Refusal::Invalid(why)) => error(StatusCode::BAD_REQUEST, &why),
@@ -358,22 +469,16 @@ async fn configuration(config: &Arc<OperatorConfig>, path: &str, request: Reques
         Some(String::from_utf8_lossy(value.as_bytes()).into_owned())
     };
     let condition = Precondition {
+        remote,
         if_match: header("if-match"),
         if_none_match: header("if-none-match"),
     };
     match method {
         Method::DELETE => answer(config.delete(name, condition).await),
-        Method::PUT => {
-            let body = to_bytes(request.into_body(), 1 << 20);
-            match tokio::time::timeout(Duration::from_secs(15), body).await {
-                Err(_) => error(StatusCode::REQUEST_TIMEOUT, "request body timed out"),
-                Ok(Err(_)) => error(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "request body exceeds route limit",
-                ),
-                Ok(Ok(bytes)) => answer(config.put(name, bytes.into(), condition).await),
-            }
-        }
+        Method::PUT => match body(request, 1 << 20).await {
+            Ok(bytes) => answer(config.put(name, bytes.into(), condition).await),
+            Err((status, why)) => error(status, why),
+        },
         _ => error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
     }
 }
@@ -503,20 +608,9 @@ pub(super) async fn serve_with_submit(
             .to_owned()
     };
     let maximum_body = if path == "/pins" { 2 << 20 } else { 1 << 20 };
-    let bytes = match tokio::time::timeout(
-        Duration::from_secs(15),
-        to_bytes(request.into_body(), maximum_body),
-    )
-    .await
-    {
-        Err(_) => return error(StatusCode::REQUEST_TIMEOUT, "request body timed out"),
-        Ok(Err(_)) => {
-            return error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "request body exceeds route limit",
-            );
-        }
-        Ok(Ok(b)) => b,
+    let bytes = match body(request, maximum_body).await {
+        Ok(bytes) => bytes,
+        Err((status, why)) => return error(status, why),
     };
     let body = if bytes.is_empty() {
         json!({})

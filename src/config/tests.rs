@@ -95,11 +95,10 @@ fn what_does_not_apply_is_left_out_and_reported() {
     let merged = merge(&[(
         "lattice",
         json!({"listen":4001,"rpc":8080,"webSocket":4002,
-        "webSocketURL":"wss://node.example/ivy","state":"recent","stateWindow":64,"connectBatch":32,
-        "operatorListen":"[::1]:8090","operatorTokens":"tokens.json"}),
+        "webSocketURL":"wss://node.example/ivy","state":"recent","stateWindow":64,"connectBatch":32}),
     )])
     .unwrap();
-    assert_eq!(merged.inert.len(), 4, "{:?}", merged.inert);
+    assert_eq!(merged.inert.len(), 3, "{:?}", merged.inert);
 }
 #[test]
 fn what_is_wrong_is_refused_and_names_its_file() {

@@ -411,26 +411,11 @@ async fn start_inner(
         read_endpoint_config.clone(),
         config.seeds.iter().map(|s| s.public_key.clone()),
     )?;
-    let initial_paths: Vec<_> = std::iter::once(vec!["Nexus".into()])
-        .chain(
-            initial_hosting
-                .iter()
-                .flat_map(|hosting| hosting.children.keys().cloned()),
-        )
-        .collect();
-    let child_seeds = initial_hosting.as_ref().is_some_and(|hosting| {
-        hosting
-            .children
-            .values()
-            .any(|settings| !settings.peers.is_empty())
-    });
     let discovery = discovery::Discovery::new(
         &config.directory,
         network.public_key.clone(),
         config.seeds.clone(),
         discovery_config,
-        &initial_paths,
-        child_seeds,
     );
     let executed_children = storage
         .journal()

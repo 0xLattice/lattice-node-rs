@@ -460,7 +460,6 @@ async fn run(
     lattice_cashew::canonical_cid(&genesis_cid).context("invalid genesis CID")?;
     let public = genesis_cid == nexus::GENESIS_CID;
     let directory = resolve(base, &config.directory);
-    let key = identity::load_or_create(&resolve(base, &config.identity_key))?;
     let mut volumes: Vec<SerializedVolume> = Vec::new();
     for file in config.bootstrap_files {
         let mut batch: Vec<SerializedVolume> =
@@ -511,6 +510,7 @@ async fn run(
     };
     let serving_in_flight_bytes = plan.overlay.resources.serving_max_in_flight_volume_bytes;
     *configured = true;
+    let key = identity::load_or_create(&resolve(base, &config.identity_key))?;
     let mut host = start_with_hosted_overlay_configuration(
         HostConfig {
             directory: directory.clone(),

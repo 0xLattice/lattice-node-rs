@@ -370,7 +370,8 @@ impl Host {
                 StreamConfig::default(),
                 64,
             ) {
-                failure = Some(error);
+                // The first is the cause: a chain under it fails for want of it.
+                failure.get_or_insert(error);
             }
             let hold = self.levels.get(&path).is_some() && !self.parent_headers_synced(&path);
             if let Some(level) = self.levels.get_mut(&path) {
@@ -385,6 +386,9 @@ impl Host {
             .into_iter()
             .filter(|(path, _)| self.levels.get(path).is_some())
             .collect();
+        let seeded = self.child_settings.values().any(|c| !c.peers.is_empty());
+        let hosted = self.levels.ordered();
+        self.discovery.remember(&hosted, seeded);
         // Child seeds are a fallback layer, not unconditional configured peers.
         // Reapplying the same paths with changed seeds must also wake maintenance.
         self.discovery.changed();

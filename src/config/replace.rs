@@ -12,6 +12,11 @@ pub fn write_durably(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
+    // One kept from other users stays so.
+    #[cfg(unix)]
+    if let Ok(old) = std::fs::metadata(path) {
+        std::fs::set_permissions(&staged, old.permissions())?;
+    }
     replace(&staged, path)
 }
 pub fn remove_durably(path: &Path) -> io::Result<()> {

@@ -304,3 +304,65 @@ fn files_edited_by_hand_are_read_at_a_reload() {
     reload_until(&|config| config["status"]["errors"] == json!([]));
     assert_eq!(hosted(root, address)["chains"], json!([]));
 }
+/// The node and its other chains run on, and it says which chain and why.
+#[test]
+fn a_chain_that_cannot_start_does_not_stop_the_node() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let [listen, rpc, _] = free_ports();
+    write(
+        root,
+        "lattice.json",
+        json!({"listen":listen,"rpc":rpc,"peers":[],"webSocket":0,
+        "hostedChains":["Nexus/Alpha/Child","Nexus/Beta"]}),
+    );
+    drop(start(root));
+    let journal = || rusqlite::Connection::open(root.join("chains/Nexus/state.db")).unwrap();
+    journal().execute_batch("INSERT INTO admission_batches(chain_path,payload,volume_roots) VALUES('Nexus/Alpha',x'00',x'00')").unwrap();
+    let (process, ready) = start(root);
+    let address = ready["rpc"].as_str().unwrap();
+    assert_eq!(hosted(root, address)["chains"], json!(["Nexus/Beta"]));
+    let config = get(root, address, "/config");
+    let chains = config["status"]["chains"].as_array().unwrap();
+    let alpha = chains.iter().find(|c| c["path"] == "Nexus/Alpha").unwrap();
+    assert_eq!(alpha["actual"], "notHosted");
+    let why = alpha["error"].as_str().unwrap();
+    assert!(
+        !why.contains("parent"),
+        "its own fault, not its child's: {why}"
+    );
+    drop(process);
+    journal()
+        .execute_batch("DELETE FROM admission_batches WHERE payload=x'00'")
+        .unwrap();
+    let (_process, ready) = start(root);
+    let chains = hosted(root, ready["rpc"].as_str().unwrap());
+    assert_eq!(chains["chains"], chains["configured"]);
+}
+/// Also a seed that comes while it runs, on a node with no peers of its own.
+#[test]
+fn a_chains_seed_makes_the_node_remember_peers() {
+    let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let [ports, more] = [(); 2].map(|()| free_ports());
+    let settings = |[listen, rpc, _]: [u16; 3]| json!({"listen":listen,"rpc":rpc,"peers":[],"webSocket":0,"hostedChains":["Nexus/Alpha"]});
+    write(dirs[0].path(), "lattice.json", settings(ports));
+    write(dirs[1].path(), "lattice.json", settings(more));
+    let (_seed, seed) = start(dirs[1].path());
+    let root = dirs[0].path();
+    let (_process, ready) = start(root);
+    let peer = format!(
+        "{}@127.0.0.1:{}",
+        seed["publicKey"].as_str().unwrap(),
+        more[0]
+    );
+    let body = json!({"peers":{"Nexus/Alpha":[peer]}}).to_string();
+    let address = ready["rpc"].as_str().unwrap();
+    let (status, _, config) = call(root, address, "PUT /config/fragments/operator", "", &body);
+    assert_eq!(status, 200, "{config}");
+    let memory = root.join("chains/Nexus/peers.json");
+    let remembered = (0..200).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        memory.exists()
+    });
+    assert!(remembered);
+}

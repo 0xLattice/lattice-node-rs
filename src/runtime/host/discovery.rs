@@ -67,6 +67,9 @@ pub(super) struct Discovery {
     announced: BTreeMap<String, u64>,
     seeds: Vec<ivy_core::PeerEndpoint>,
     memory: Option<super::super::peer_memory::PeerMemory>,
+    directory: std::path::PathBuf,
+    /// Not remembered: this node, and the peers it always dials.
+    excluded: BTreeSet<String>,
     pass: Option<DiscoveryPass>,
     connected: bool,
     config: DiscoveryConfig,
@@ -104,26 +107,18 @@ impl Discovery {
         own_key: String,
         seeds: Vec<ivy_core::PeerEndpoint>,
         config: DiscoveryConfig,
-        initial_paths: &[Vec<String>],
-        child_seeds: bool,
     ) -> Self {
         let excluded = std::iter::once(own_key)
             .chain(seeds.iter().map(|e| e.public_key.clone()))
             .collect();
-        let memory =
-            (!seeds.is_empty() || !config.seed_peers.is_empty() || child_seeds).then(|| {
-                super::super::peer_memory::PeerMemory::open(
-                    directory,
-                    initial_paths,
-                    excluded,
-                    now(),
-                )
-            });
-        Self {
+        let seeded = !seeds.is_empty() || !config.seed_peers.is_empty();
+        let mut discovery = Self {
+            directory: directory.to_owned(),
+            excluded,
             search: PeerSearch::default(),
             announced: BTreeMap::new(),
             seeds,
-            memory,
+            memory: None,
             pass: None,
             config,
             next_pass: 0,
@@ -131,6 +126,25 @@ impl Discovery {
             announcements: VecDeque::new(),
             next_announcement_batch: 0,
             connected: false,
+        };
+        discovery.remember(&[], seeded);
+        discovery
+    }
+    /// Remembers the peers of these chains too. A node without a seed for any
+    /// chain is one its operator isolated: it remembers no peers.
+    pub(super) fn remember(&mut self, chains: &[Vec<String>], seeded: bool) {
+        if self.memory.is_none() && seeded {
+            self.memory = Some(super::super::peer_memory::PeerMemory::open(
+                &self.directory,
+                &[vec!["Nexus".into()]],
+                self.excluded.clone(),
+                now(),
+            ));
+        }
+        if let Some(memory) = &mut self.memory {
+            for chain in chains {
+                memory.track(chain.clone(), now());
+            }
         }
     }
 }

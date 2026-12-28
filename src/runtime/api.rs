@@ -271,6 +271,7 @@ async fn configuration(config: &Arc<OperatorConfig>, path: &str, request: Reques
         Err(Refusal::Invalid(why)) => error(StatusCode::BAD_REQUEST, &why),
         Err(Refusal::NotFound(why)) => error(StatusCode::NOT_FOUND, &why),
         Err(Refusal::Changed(why)) => error(StatusCode::PRECONDITION_FAILED, &why),
+        Err(Refusal::Failed(why)) => error(StatusCode::INTERNAL_SERVER_ERROR, &why),
     };
     let method = request.method().clone();
     let read = method == Method::GET || method == Method::HEAD;
@@ -287,7 +288,11 @@ async fn configuration(config: &Arc<OperatorConfig>, path: &str, request: Reques
     if read {
         return match config.fragment(&name) {
             Ok((bytes, version)) => {
-                let headers = [("content-type", "application/json"), ("etag", &version)];
+                let headers = [
+                    ("content-type", "application/json"),
+                    ("cache-control", "no-store"),
+                    ("etag", &version),
+                ];
                 (headers, bytes).into_response()
             }
             Err(refusal) => answer(Err(refusal)),

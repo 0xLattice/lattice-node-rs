@@ -31,6 +31,8 @@ pub enum Refusal {
     NotFound(String),
     /// The fragment is not the version the client read.
     Changed(String),
+    /// The file could not be written.
+    Failed(String),
 }
 /// Which version of a fragment a change is for; without one, any.
 #[derive(Debug, Clone, Default)]
@@ -142,7 +144,7 @@ impl OperatorConfig {
                 Some(bytes) => write_durably(&file, &bytes),
                 None => remove_durably(&file),
             }
-            .map_err(|error| invalid(anyhow::anyhow!("{}: {error}", file.display())))?;
+            .map_err(|error| Refusal::Failed(format!("{}: {error}", file.display())))?;
             state.wanted = wanted;
             state.reload_error = None;
             config.converge(&mut state).await;
@@ -150,7 +152,7 @@ impl OperatorConfig {
         };
         tokio::spawn(change)
             .await
-            .map_err(|error| invalid(error.into()))?
+            .map_err(|error| Refusal::Failed(error.to_string()))?
     }
     /// Reads every file again. What does not check is not used, and is
     /// reported until something does.
@@ -189,18 +191,22 @@ impl OperatorConfig {
         let mut reason = None;
         match (self.plan)(&state.wanted.topology) {
             Ok(hosting) if state.applied.as_ref() == Some(&hosting) => {}
-            Ok(hosting) => match self
-                .host
-                .request("POST /hosted-chains", hosting.clone())
-                .await
-            {
-                Ok((200, _)) => state.applied = Some(hosting),
-                Ok((_, answer)) => {
-                    state.applied = None;
-                    reason = answer["error"]["message"].as_str().map(str::to_owned);
+            Ok(hosting) => {
+                // Unknown until it answers: it may still do what it was too
+                // busy to answer for.
+                state.applied = None;
+                let answer = self
+                    .host
+                    .request("POST /hosted-chains", hosting.clone())
+                    .await;
+                match answer {
+                    Ok((200, _)) => state.applied = Some(hosting),
+                    Ok((_, answer)) => {
+                        reason = answer["error"]["message"].as_str().map(str::to_owned);
+                    }
+                    Err(error) => reason = Some(error.to_string()),
                 }
-                Err(error) => reason = Some(error.to_string()),
-            },
+            }
             Err(error) => reason = Some(format!("{error:#}")),
         }
         let running = self.running().await;

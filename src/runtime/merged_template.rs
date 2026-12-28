@@ -357,6 +357,7 @@ impl<S: ContentSource> LocalAssembly<'_, S> {
                 .node
                 .as_deref()
                 .ok_or_else(|| lattice_cashew::Error::MissingContent(header.0.raw_cid.clone()))?;
+            state_held(previous, self.source)?;
             let spec = previous.spec.0.resolve(self.source, None)?;
             let spec = spec.node.as_deref().ok_or_else(|| {
                 lattice_cashew::Error::MissingContent(previous.spec.0.raw_cid.clone())
@@ -463,6 +464,11 @@ impl<S: ContentSource> LocalAssembly<'_, S> {
     }
 }
 
+/// A block built on one whose state is gone could not be executed.
+fn state_held(previous: &Block, source: &impl ContentSource) -> Result<(), lattice_cashew::Error> {
+    source.fetch(&previous.post_state.0.raw_cid).map(drop)
+}
+
 /// Assemble a root and its locally hosted descendants from a coherent host
 /// snapshot. `previous` child headers must already be selected for anchor
 /// continuity against each parent's entering state.
@@ -496,6 +502,7 @@ pub fn build_merged_template(
         .node
         .as_deref()
         .ok_or_else(|| lattice_cashew::Error::MissingContent(job.tip_cid.clone()))?;
+    state_held(previous, source)?;
     let spec = previous.spec.0.resolve(source, None)?;
     let spec = spec
         .node

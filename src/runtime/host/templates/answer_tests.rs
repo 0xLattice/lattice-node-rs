@@ -182,13 +182,19 @@ async fn a_nonce_that_only_meets_a_child_mines_the_child() {
     running.task.await.unwrap().unwrap();
 }
 /// A peer's proof of more work on a block the child left takes the child back
-/// to it, though this node let its body go.
+/// to it, though this node let its body go. If its state went too, the child
+/// is left out of the work, and the root is still mined.
 #[tokio::test(flavor = "current_thread")]
 async fn a_child_moves_between_siblings_whose_bodies_are_not_kept() {
+    for state in [StateRetention::All, StateRetention::Tip] {
+        child_moves_back(state).await;
+    }
+}
+async fn child_moves_back(state: StateRetention) {
     let (dir, running) = fixture_row_with_retention(
         9,
         RetentionPolicy {
-            state: StateRetention::All,
+            state,
             bodies: BodyRetention::None,
         },
     )
@@ -246,9 +252,14 @@ async fn a_child_moves_between_siblings_whose_bodies_are_not_kept() {
     };
     let (issued, block) = template(handle, json!({"recipients":[]})).await;
     work(issued, block, 0).await;
-    let first = template(handle, json!({"recipients":[]})).await;
+    // Each sibling pays its own miner, so their states differ.
+    let paying_child = |owner: &[u8]| {
+        let address = lattice_cashew::cid_for_bytes(0x71, owner);
+        json!({"recipients":[{"chainPath":["Nexus","Alpha"],"address":address}]})
+    };
+    let first = template(handle, paying_child(b"one")).await;
     tokio::time::sleep(Duration::from_millis(5)).await;
-    let second = template(handle, paying(b"another")).await;
+    let second = template(handle, paying_child(b"another")).await;
     let (one, _) = work(first.0.clone(), first.1.clone(), 0).await;
     let (two, _) = work(second.0, second.1, 0).await;
     assert_ne!(one, two);
@@ -309,7 +320,16 @@ async fn a_child_moves_between_siblings_whose_bodies_are_not_kept() {
     let (_, info) = handle.request(route, Value::Null).await.unwrap();
     assert_eq!(info["tipCID"].as_str(), one.as_deref());
     // It is mined on: its next block is the one after.
-    let (issued, next) = template(handle, json!({"recipients":[]})).await;
+    let (issued, mut next) = template(handle, json!({"recipients":[]})).await;
+    if state == StateRetention::Tip {
+        assert!(!next.children.node.as_deref().unwrap().contains_key("Alpha"));
+        search(&mut next, Block::has_valid_pow);
+        let mined = submit(handle, &issued, &next).await;
+        assert_eq!(mined["disposition"], "canonicalized", "{mined}");
+        handle.shutdown().await;
+        running.task.await.unwrap().unwrap();
+        return;
+    }
     let children = next.children.node.as_deref().unwrap();
     let child = children["Alpha"].0.node.as_deref().unwrap();
     let parent = child.parent.as_ref().map(|v| v.0.raw_cid.clone());

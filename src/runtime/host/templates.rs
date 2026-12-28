@@ -6,8 +6,6 @@ use crate::runtime::template::TemplateBuildError;
 pub(super) struct TemplateTask {
     session: acquire::Session,
     base: acquire::Base,
-    /// The states it is built on. Without one its block could not be executed.
-    states: Vec<String>,
     job: TemplateJob,
     anchor: Option<lattice_validation::DifficultyAnchor>,
     contexts: BTreeMap<Vec<String>, ChildTemplateContext>,
@@ -28,20 +26,13 @@ impl TemplateTask {
             snapshot: self.content.snapshot(),
             session: &self.session,
         };
-        let output = self
-            .states
-            .iter()
-            .try_for_each(|state| lattice_cashew::ContentSource::fetch(&source, state).map(drop))
-            .map_err(TemplateBuildError::from)
-            .and_then(|()| {
-                super::super::merged_template::build_merged_template(
-                    &self.job,
-                    &source,
-                    now(),
-                    self.anchor,
-                    &self.contexts,
-                )
-            });
+        let output = super::super::merged_template::build_merged_template(
+            &self.job,
+            &source,
+            now(),
+            self.anchor,
+            &self.contexts,
+        );
         let preserved = self.session.check().and_then(|()| match &output {
             Ok(output) => Volume::new(output.build.block.clone())
                 .map_err(crate::storage::StoreError::from)
@@ -89,12 +80,6 @@ impl Host {
             read => read?,
         };
         let base = acquire::Base::new(&job.tip_cid, &tip)?;
-        let states = contexts
-            .values()
-            .filter_map(|c| c.previous.as_ref()?.0.node.as_deref())
-            .chain([&tip])
-            .map(|block| block.post_state.0.raw_cid.clone())
-            .collect();
         let anchor = self.chain.tree().difficulty_anchor(&job.tip_cid).map(|a| {
             lattice_validation::DifficultyAnchor {
                 block_height: a.block_height,
@@ -117,7 +102,6 @@ impl Host {
         Ok(Some(TemplateTask {
             session,
             base,
-            states,
             content,
             job,
             contexts,

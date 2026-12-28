@@ -202,9 +202,10 @@ impl Tokens {
         if !name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+            || [".", ".."].contains(&name.as_str())
         {
             return Err(invalid(
-                "a token's name is letters, digits, '.', '_' and '-'".into(),
+                "a token's name is letters, digits, '.', '_' and '-', and not dots alone".into(),
             ));
         }
         let mut secret = [0; 32];

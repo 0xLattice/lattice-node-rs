@@ -414,7 +414,12 @@ fn logs(query: &str) -> Response {
 }
 /// Lists, makes and revokes tokens.
 async fn manage(tokens: Arc<Tokens>, path: &str, request: Request) -> Response {
-    let name = path.strip_prefix("/tokens/").map(str::to_owned);
+    // A file written by hand may hold any name.
+    let name = path.strip_prefix("/tokens/").map(|name| {
+        let coded = format!("name={}", name.replace('+', "%2B").replace('&', "%26"));
+        let decoded = form_urlencoded::parse(coded.as_bytes()).next();
+        decoded.map_or_else(String::new, |(_, name)| name.into_owned())
+    });
     let method = request.method().clone();
     let changed = match (name, method) {
         (None, Method::GET | Method::HEAD) => Ok(tokens.list()),

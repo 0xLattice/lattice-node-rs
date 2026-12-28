@@ -76,9 +76,12 @@ fn answer(address: &str, request: &str, headers: &str, body: &str) -> String {
     let mut stream = TcpStream::connect(address).unwrap();
     let length = body.len();
     write!(stream, "{request} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {length}\r\n{headers}\r\n{body}").unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
-    response
+    let mut response = Vec::new();
+    // What is refused without reading its body may be cut off once answered.
+    if let Err(error) = stream.read_to_end(&mut response) {
+        assert!(!response.is_empty(), "{error}");
+    }
+    String::from_utf8(response).unwrap()
 }
 fn get(root: &Path, address: &str, path: &str) -> Value {
     let (status, _, body) = call(root, address, &format!("GET {path}"), "", "");

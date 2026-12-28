@@ -41,6 +41,22 @@ The operator API reads and changes the settings of a node started with
 
 `POST /hosted-chains` answers 409 here: the files say what is hosted.
 
+## Creating a child chain
+
+`POST /chains` creates one, once, and answers `{"path", "created"}`:
+
+```json
+{"path": "Nexus/Beta", "spec": {"...": "a ChainSpec"},
+ "premineTo": "<address, with a premine only>",
+ "genesisTransactions": [{"transaction": {"...": "as POST /transactions takes"}}],
+ "policyModules": ["<base64 of a WASM module the spec names>"]}
+```
+
+What fixes the genesis is checked and kept under `specs/`. The chain is not
+hosted yet: list its path in a fragment's `hostedChains`, and its genesis is
+mined. The same creation again answers `created: false`. A path created with
+something else, or followed here without a spec, is 409.
+
 ## From another machine
 
 `operatorListen` (`address:port`) opens the operator API to other machines and

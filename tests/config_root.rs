@@ -696,3 +696,89 @@ fn another_machine_reaches_the_node_with_a_token_and_only_as_far_as_it_goes() {
         "{status} {said}"
     );
 }
+#[test]
+fn a_child_chain_is_created_once_and_mined_when_it_is_hosted() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let [listen, rpc, _] = free_ports();
+    write(
+        root,
+        "lattice.json",
+        json!({"listen":listen,"rpc":rpc,"peers":[],"webSocket":0,
+        "hostedChains":["Nexus/Synced"]}),
+    );
+    let (process, ready) = start(root);
+    let address = ready["rpc"].as_str().unwrap().to_owned();
+    let spec = json!({"maxNumberOfTransactionsPerBlock":100,"maxStateGrowth":100000,"maxBlockSize":1000000,
+        "premine":0,"targetBlockTime":1000,"initialReward":1024,"halvingInterval":10000,"halfLife":100,
+        "wasmPolicies":[]});
+    let create = |chain: Value| {
+        let (status, _, answer) = call(root, &address, "POST /chains", "", &chain.to_string());
+        (status, answer)
+    };
+    let alpha = json!({"path":"Nexus/Alpha","spec":spec});
+    // Of a creation cut short: not this chain's.
+    write(root, "specs/Nexus%2FAlpha.premine-to", json!("someone"));
+    assert_eq!(
+        create(alpha.clone()),
+        (200, json!({"path":"Nexus/Alpha","created":true}))
+    );
+    assert_eq!(
+        create(alpha.clone()),
+        (200, json!({"path":"Nexus/Alpha","created":false}))
+    );
+    assert_eq!(
+        hosted(root, &address)["configured"],
+        json!(["Nexus/Synced"]),
+        "not hosted by it"
+    );
+
+    let mut other = spec.clone();
+    other["initialReward"] = json!(2048);
+    assert_eq!(create(json!({"path":"Nexus/Alpha","spec":other})).0, 409);
+    assert_eq!(
+        create(json!({"path":"Nexus/Synced","spec":spec})).0,
+        409,
+        "a rival genesis"
+    );
+    let mut premine = spec.clone();
+    premine["premine"] = json!(5);
+    let mut policy = spec.clone();
+    policy["wasmPolicies"] = json!([{"moduleCID":"bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy",
+        "abiVersion":1,"scope":"transaction","entrypoint":"validate"}]);
+    for wrong in [
+        json!({"path":"Nexus/Beta"}),
+        json!({"path":"Nexus","spec":spec}),
+        json!({"path":"Nexus//Beta","spec":spec}),
+        json!({"path":"Nexus/Beta","spec":premine}),
+        json!({"path":"Nexus/Beta","spec":spec,"premineTo":"someone"}),
+        json!({"path":"Nexus/Beta","spec":policy}),
+        json!({"path":"Nexus/Beta","spec":spec,"genesisTransactions":[{}]}),
+    ] {
+        assert_eq!(create(wrong.clone()).0, 400, "{wrong}");
+    }
+    let kept: Vec<_> = std::fs::read_dir(root.join("specs"))
+        .unwrap()
+        .map(|f| f.unwrap().file_name())
+        .collect();
+    assert_eq!(kept, ["Nexus%2FAlpha.json"], "nothing of what was refused");
+
+    let host = json!({"hostedChains":["Nexus/Alpha"]}).to_string();
+    let (status, _, config) = call(root, &address, "PUT /config/fragments/operator", "", &host);
+    assert_eq!(status, 200, "{config}");
+    let mined = |address: &str| {
+        let (_, _, work) = call(root, address, "POST /mining/templates", "", "{}");
+        work.to_string().contains("Nexus/Alpha") || work.to_string().contains("\"Alpha\"")
+    };
+    println!(
+        "{}",
+        call(root, &address, "POST /mining/templates", "", "{}").2
+    );
+    assert!(mined(&address), "its genesis is offered to miners");
+    drop(process);
+    let (_process, ready) = start(root);
+    assert!(
+        mined(ready["rpc"].as_str().unwrap()),
+        "also after a restart"
+    );
+}

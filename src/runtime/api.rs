@@ -343,7 +343,7 @@ async fn authorized(state: &ApiState, mut request: Request) -> Response {
         };
     }
     let config = state.backend.config();
-    if path == "/config" || path.starts_with("/config/") {
+    if path == "/config" || path == "/chains" || path.starts_with("/config/") {
         let Some(config) = config else {
             return error(
                 StatusCode::CONFLICT,
@@ -491,6 +491,7 @@ async fn configuration(
         Ok(value) => bounded_json(StatusCode::OK, &value, 4 << 20),
         Err(Refusal::Invalid(why)) => error(StatusCode::BAD_REQUEST, &why),
         Err(Refusal::NotFound(why)) => error(StatusCode::NOT_FOUND, &why),
+        Err(Refusal::Exists(why)) => error(StatusCode::CONFLICT, &why),
         Err(Refusal::Changed(why)) => error(StatusCode::PRECONDITION_FAILED, &why),
         Err(Refusal::Failed(why)) => error(StatusCode::INTERNAL_SERVER_ERROR, &why),
     };
@@ -499,9 +500,19 @@ async fn configuration(
     if path == "/config" && read {
         return answer(Ok(config.current().await));
     }
+    if path == "/chains" && method == Method::POST {
+        let bytes = match body(request.into_body(), LARGEST_BODY).await {
+            Ok(bytes) => bytes,
+            Err((status, why)) => return error(status, why),
+        };
+        let Ok(chain) = crate::core::wire::decode_json_value(&bytes) else {
+            return error(StatusCode::BAD_REQUEST, "invalid JSON");
+        };
+        return answer(config.create(chain).await);
+    }
     let Some(name) = path.strip_prefix("/config/fragments/") else {
         return match path {
-            "/config" => error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
+            "/config" | "/chains" => error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
             _ => error(StatusCode::NOT_FOUND, "unknown route"),
         };
     };

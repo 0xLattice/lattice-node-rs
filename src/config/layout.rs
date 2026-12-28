@@ -36,7 +36,8 @@ impl Layout {
             .join(super::FRAGMENTS_DIRECTORY)
             .join(format!("{name}.json"))
     }
-    fn spec_file(&self, chain: &str, suffix: &str) -> PathBuf {
+    /// A file kept for a chain created here, by its kind.
+    pub fn spec_file(&self, chain: &str, suffix: &str) -> PathBuf {
         let name: String = chain
             .bytes()
             .map(|byte| match byte {

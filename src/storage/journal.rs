@@ -236,6 +236,14 @@ impl NodeStore {
         }
         Ok(result)
     }
+    /// Whether any block of this chain was ever accepted here.
+    pub fn holds_blocks(&self, path: &[String]) -> Result<bool, StoreError> {
+        Ok(self.db.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM accepted_blocks WHERE chain_path=?1)",
+            [path_key(path)?],
+            |row| row.get(0),
+        )?)
+    }
     /// Root-level recovery revision floor: count durable batches, never CAS volumes.
     pub fn revision_floor(&self, path: &[String]) -> Result<u64, StoreError> {
         Ok(self.db.lock().unwrap().query_row(

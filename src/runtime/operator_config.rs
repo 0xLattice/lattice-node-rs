@@ -6,7 +6,7 @@
 //! name. Every other key waits for the next start, and is listed until then.
 //! A change is refused, and nothing is written, unless the node would start
 //! from what it makes.
-use super::host::HostHandle;
+use super::{creation, host::HostHandle};
 use crate::config::{
     BASE_NAME, FILE_NAME, HostedTree, Layer, Layout, MergedConfig, NEXUS, Topology, remove_durably,
     valid_fragment_name, write_durably,
@@ -29,6 +29,8 @@ pub type Plan = Box<dyn Fn(&Topology) -> anyhow::Result<Value> + Send + Sync>;
 pub enum Refusal {
     Invalid(String),
     NotFound(String),
+    /// It is there already, and otherwise.
+    Exists(String),
     /// The fragment is not the version the client read.
     Changed(String),
     /// The file could not be written.
@@ -170,6 +172,24 @@ impl OperatorConfig {
         tokio::spawn(change)
             .await
             .map_err(|error| Refusal::Failed(error.to_string()))?
+    }
+    /// Creates a child chain, without hosting it.
+    pub async fn create(self: &Arc<Self>, chain: Value) -> Result<Value, Refusal> {
+        let config = self.clone();
+        let change = async move {
+            let _alone = config.state.lock().await;
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            let now = now.unwrap_or_default().as_millis() as i64;
+            let holds_blocks = |path: &[String]| config.host.holds_blocks(path);
+            creation::create(&config.layout, &chain, holds_blocks, now)
+        };
+        let created = tokio::spawn(change).await;
+        match created.map_err(|error| Refusal::Failed(error.to_string()))? {
+            Ok(created) => Ok(created),
+            Err(creation::Refusal::Invalid(why)) => Err(Refusal::Invalid(why)),
+            Err(creation::Refusal::Exists(why)) => Err(Refusal::Exists(why)),
+            Err(creation::Refusal::Failed(why)) => Err(Refusal::Failed(why)),
+        }
     }
     pub fn layout(&self) -> &Layout {
         &self.layout

@@ -90,6 +90,11 @@ impl HostHandle {
             .await?;
         Ok(tokio::time::timeout(std::time::Duration::from_secs(60), rx).await??)
     }
+    /// Whether the node's storage has blocks of this chain.
+    pub fn holds_blocks(&self, path: &[String]) -> anyhow::Result<bool> {
+        let storage = self.storage.upgrade().context("node stopped")?;
+        Ok(storage.journal().holds_blocks(path)?)
+    }
     pub async fn volume(&self, cid: &str) -> anyhow::Result<Option<Vec<u8>>> {
         Ok(self
             .volumes(vec![cid.into()], usize::MAX)

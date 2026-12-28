@@ -387,8 +387,9 @@ impl Host {
             .filter(|(path, _)| self.levels.get(path).is_some())
             .collect();
         let seeded = self.child_settings.values().any(|c| !c.peers.is_empty());
-        let hosted = self.levels.ordered();
-        self.discovery.remember(&hosted, seeded);
+        // One that did not start keeps its peers for when it does.
+        let configured: Vec<_> = desired.into_iter().collect();
+        self.discovery.remember(&configured, seeded);
         // Child seeds are a fallback layer, not unconditional configured peers.
         // Reapplying the same paths with changed seeds must also wake maintenance.
         self.discovery.changed();

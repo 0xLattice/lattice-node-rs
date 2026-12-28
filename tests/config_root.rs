@@ -344,11 +344,25 @@ fn a_chain_that_cannot_start_does_not_stop_the_node() {
 fn a_chains_seed_makes_the_node_remember_peers() {
     let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
     let [ports, more] = [(); 2].map(|()| free_ports());
-    let settings = |[listen, rpc, _]: [u16; 3]| json!({"listen":listen,"rpc":rpc,"peers":[],"webSocket":0,"hostedChains":["Nexus/Alpha"]});
+    let settings = |[listen, rpc, _]: [u16; 3]| json!({"listen":listen,"rpc":rpc,"peers":[],"webSocket":0,"hostedChains":["Nexus/Alpha","Nexus/Broken"]});
     write(dirs[0].path(), "lattice.json", settings(ports));
     write(dirs[1].path(), "lattice.json", settings(more));
     let (_seed, seed) = start(dirs[1].path());
     let root = dirs[0].path();
+    drop(start(root));
+    let journal = rusqlite::Connection::open(root.join("chains/Nexus/state.db")).unwrap();
+    journal.execute_batch("INSERT INTO admission_batches(chain_path,payload,volume_roots) VALUES('Nexus/Broken',x'00',x'00')").unwrap();
+    drop(journal);
+    let memory = root.join("chains/Nexus/peers.json");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let known = json!({"publicKey":"b".repeat(64),"host":"192.0.2.1","port":4001,"lastSeen":now.as_millis() as u64,"failures":0});
+    write(
+        root,
+        "chains/Nexus/peers.json",
+        json!({"version":2,"chains":{"Nexus/Broken":[known]}}),
+    );
     let (_process, ready) = start(root);
     let peer = format!(
         "{}@127.0.0.1:{}",
@@ -359,10 +373,12 @@ fn a_chains_seed_makes_the_node_remember_peers() {
     let address = ready["rpc"].as_str().unwrap();
     let (status, _, config) = call(root, address, "PUT /config/fragments/operator", "", &body);
     assert_eq!(status, 200, "{config}");
-    let memory = root.join("chains/Nexus/peers.json");
-    let remembered = (0..200).any(|_| {
+    // Written once that peer is reached, with a chain that did not start.
+    let remembered = (0..200).find_map(|_| {
         std::thread::sleep(std::time::Duration::from_millis(50));
-        memory.exists()
+        let book: Value = serde_json::from_slice(&std::fs::read(&memory).ok()?).ok()?;
+        (book["chains"]["Nexus/Alpha"].as_array()?.len() == 1).then_some(book)
     });
-    assert!(remembered);
+    let remembered = remembered.expect("the peer is remembered");
+    assert_eq!(remembered["chains"]["Nexus/Broken"][0]["host"], "192.0.2.1");
 }

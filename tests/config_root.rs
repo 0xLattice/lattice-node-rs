@@ -420,6 +420,9 @@ fn a_restart_or_a_wipe_ends_the_node_for_its_manager_to_start_again() {
     assert_eq!(post("/restart").0, 409);
     assert_eq!(post("/wipe").0, 409);
     write(root, "lattice.json", settings);
+    // A client that never finishes its request does not hold it up.
+    let mut stalled = TcpStream::connect(address).unwrap();
+    write!(stalled, "GET /health HTTP/1.1\r\nHost: l").unwrap();
     assert_eq!(post("/restart"), (202, json!({"restarting":true})));
     assert_eq!(post("/wipe").0, 409, "one is under way");
     assert_eq!(ends(&mut process), 75);
@@ -434,8 +437,23 @@ fn a_restart_or_a_wipe_ends_the_node_for_its_manager_to_start_again() {
     );
     assert_eq!(ends(&mut process), 75);
     assert!(kept.exists(), "not before the next start");
+    // As on a disk of its own.
+    #[cfg(unix)]
+    let foreign = {
+        use std::os::unix::fs::PermissionsExt;
+        let foreign = root.join("chains/Nexus/lost+found");
+        std::fs::create_dir(&foreign).unwrap();
+        std::fs::write(foreign.join("file"), "").unwrap();
+        let allow = move |mode| {
+            std::fs::set_permissions(&foreign, PermissionsExt::from_mode(mode)).unwrap()
+        };
+        allow(0o000);
+        allow
+    };
     let (mut process, wiped) = start(root);
     assert!(!kept.exists());
+    #[cfg(unix)]
+    foreign(0o700);
     assert_eq!(wiped["publicKey"], again["publicKey"], "the identity stays");
     // Once.
     std::fs::write(&kept, "").unwrap();
@@ -443,4 +461,27 @@ fn a_restart_or_a_wipe_ends_the_node_for_its_manager_to_start_again() {
     assert_eq!(ends(&mut process), 0);
     let _process = start(root);
     assert!(kept.exists());
+}
+/// Nothing of a refused wipe may be left for the next start to find.
+#[cfg(unix)]
+#[test]
+fn a_wipe_that_could_not_be_recorded_wipes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let [listen, rpc, _] = free_ports();
+    write(
+        root,
+        "lattice.json",
+        json!({"listen":listen,"rpc":rpc,"peers":[],"webSocket":0}),
+    );
+    let (_process, ready) = start(root);
+    let run = root.join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    // Written, and then not synced: its directory cannot be read.
+    std::fs::set_permissions(&run, PermissionsExt::from_mode(0o300)).unwrap();
+    let (status, _, answer) = call(root, ready["rpc"].as_str().unwrap(), "POST /wipe", "", "");
+    std::fs::set_permissions(&run, PermissionsExt::from_mode(0o700)).unwrap();
+    assert_eq!(status, 500, "{answer}");
+    assert!(!run.join("wipe-requested").exists());
 }

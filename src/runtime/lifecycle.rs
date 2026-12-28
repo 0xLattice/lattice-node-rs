@@ -55,7 +55,11 @@ impl Lifecycle {
 }
 
 pub fn request_wipe(layout: &Layout) -> std::io::Result<()> {
-    write_durably(&layout.wipe_request(), b"")
+    let request = layout.wipe_request();
+    write_durably(&request, b"").inspect_err(|_| {
+        // It may be there all the same, and would wipe unasked.
+        let _ = std::fs::remove_file(&request);
+    })
 }
 /// Wipes the storage if that was asked for; the identity and the settings
 /// stay. One cut short is done again at the next start.
@@ -73,10 +77,13 @@ pub fn perform_requested_wipe(layout: &Layout) -> anyhow::Result<()> {
             if entry.file_name() == LOCK_FILE {
                 continue;
             }
-            if entry.file_type()?.is_dir() {
-                std::fs::remove_dir_all(entry.path())?;
-            } else {
-                std::fs::remove_file(entry.path())?;
+            let path = entry.path();
+            if !entry.file_type()?.is_dir() {
+                std::fs::remove_file(&path).with_context(|| path.display().to_string())?;
+            } else if let Err(error) = std::fs::remove_dir_all(&path) {
+                // Not the node's, whose storage is files: a disk's own
+                // lost+found, say.
+                eprintln!("lattice-node: not wiped: {}: {error}", path.display());
             }
         }
     }

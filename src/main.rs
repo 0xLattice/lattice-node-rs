@@ -108,6 +108,7 @@ struct Seed {
 }
 /// Tells a process manager not to start it again as it is: sysexits' EX_CONFIG.
 const EXIT_CONFIGURATION: u8 = 78;
+const LAST_ANSWERS: std::time::Duration = std::time::Duration::from_secs(5);
 impl Config {
     /// What a host's settings stand for.
     fn of_host(layout: &Layout, settings: &Topology) -> anyhow::Result<Self> {
@@ -652,17 +653,25 @@ async fn run(
         PublicHttp(Result<std::io::Result<()>, tokio::task::JoinError>),
     }
     let end = tokio::select! {r=stop_signal()=>End::Signal(r),_=lifecycle.begun()=>End::Signal(Ok(())),r=&mut host.task=>End::Host(r),r=&mut server=>End::Http(r),r=&mut public_server=>End::PublicHttp(r)};
+    // However it ends, nothing asked for from here on is taken.
+    let _ = lifecycle.ask(Ending::Stop, || Ok(()));
     let _ = stop.send(());
     let _ = public_stop.send(());
     let _ = host.handle.shutdown().await;
     if !matches!(&end, End::Host(_)) {
         host.task.await??;
     }
-    if !matches!(&end, End::Http(_)) {
-        server.await??;
+    // Answers on their way are sent. A client that stalls holds up no more.
+    let deadline = tokio::time::Instant::now() + LAST_ANSWERS;
+    if !matches!(&end, End::Http(_))
+        && let Ok(ended) = tokio::time::timeout_at(deadline, server).await
+    {
+        ended??;
     }
-    if !matches!(&end, End::PublicHttp(_)) {
-        public_server.await??;
+    if !matches!(&end, End::PublicHttp(_))
+        && let Ok(ended) = tokio::time::timeout_at(deadline, public_server).await
+    {
+        ended??;
     }
     drop(cookie);
     match end {

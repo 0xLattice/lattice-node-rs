@@ -380,7 +380,7 @@ async fn start_inner(
     chain.set_finality_window(finality.window(&["Nexus".into()]));
     storage.release_cached_volumes("bootstrap")?;
     let state = MiningState::new(
-        chain.tree().executed_prefix().unwrap().into(),
+        chain.act_on_tip(),
         Some(genesis.spec().0.node.as_deref().unwrap().clone()),
         MiningConfig {
             mempool: crate::core::mempool::MempoolLimits {
@@ -560,12 +560,7 @@ impl Host {
         }
     }
     fn tip_changed(&mut self) -> anyhow::Result<()> {
-        let tip = self
-            .chain
-            .tree()
-            .executed_prefix()
-            .unwrap_or(&self.genesis)
-            .to_owned();
+        let tip = self.chain.act_on_tip();
         let old = self.mining.state().tip_cid().to_owned();
         if tip == old {
             return Ok(());
@@ -597,14 +592,14 @@ impl Host {
         }
         let mut confirmed = BTreeSet::new();
         for cid in entered {
-            for tx in self.transactions(&cid)? {
+            for tx in self.returned_transactions(&cid)? {
                 confirmed.insert(content_id(&tx)?);
             }
         }
         let mut returned = vec![];
         for cid in left.iter().rev() {
             returned.extend(
-                self.transactions(cid)?
+                self.returned_transactions(cid)?
                     .into_iter()
                     .filter(|tx| content_id(tx).is_ok_and(|cid| !confirmed.contains(&cid))),
             );
@@ -614,7 +609,8 @@ impl Host {
             confirmed,
             returned,
             left,
-        }))
+        }))?;
+        self.refresh_child_mining()
     }
     async fn run(mut self, mut input: mpsc::Receiver<Command>) -> anyhow::Result<()> {
         let mut timer = tokio::time::interval(std::time::Duration::from_millis(250));
@@ -872,7 +868,15 @@ impl Host {
     async fn drain(&mut self) -> anyhow::Result<()> {
         let mut deferred_preflights = VecDeque::new();
         let mut deferred_connections = VecDeque::new();
-        while let Some(work) = self.queue.pop_front() {
+        loop {
+            let Some(work) = self.queue.pop_front() else {
+                // A header alone can make an executed branch the heavier one.
+                self.tip_changed()?;
+                if self.queue.is_empty() {
+                    break;
+                }
+                continue;
+            };
             match work {
                 Work::RootConnect(jobs) => deferred_connections.push_back(Work::RootConnect(jobs)),
                 Work::ChildConnect(path, job) => {
@@ -1140,6 +1144,7 @@ impl Host {
             settled,
         } in std::mem::take(&mut self.mined_replies)
         {
+            let tip = self.mining.state().tip_cid();
             let executed = self.chain.tree().is_executed(&cid);
             // Swift answers held side headers that the body window will not
             // execute. This acknowledges weighing, not a validation verdict.
@@ -1161,7 +1166,7 @@ impl Host {
             let accepted = accepted && settled.is_none();
             let disposition = if let Some(settled) = settled {
                 settled
-            } else if self.chain.tree().executed_prefix() == Some(cid.as_str()) {
+            } else if tip == cid {
                 "canonicalized"
             } else if accepted {
                 "acceptedSide"
@@ -1183,7 +1188,7 @@ impl Host {
                     durable_children.push(json!({"directory":directory,"childCID":child_cid}));
                 }
             }
-            self.reply(id,(200,json!({"accepted":accepted,"disposition":disposition,"tipCID":self.chain.tree().executed_prefix(),"durableChildProofs":durable_children})));
+            self.reply(id,(200,json!({"accepted":accepted,"disposition":disposition,"tipCID":self.mining.state().tip_cid(),"durableChildProofs":durable_children})));
         }
         // Dequeue checks again whether each still has anything to decide: a
         // later effect of this drain can have moved the tip.

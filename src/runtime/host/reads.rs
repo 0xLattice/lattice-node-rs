@@ -626,7 +626,7 @@ impl Host {
             .then_some((high, hash, block.timestamp)))
     }
     pub(super) fn canonical_at(&self, height: u64) -> Option<String> {
-        let mut at = self.chain.tree().executed_prefix()?;
+        let mut at = self.mining.state().tip_cid();
         loop {
             let h = self.chain.tree().height(at)?;
             if h == height {

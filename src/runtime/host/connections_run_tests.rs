@@ -231,3 +231,83 @@ async fn a_run_whose_blocks_were_given_up_meanwhile_leaves_nothing_stuck() {
         stop(running).await;
     }
 }
+/// Two chains of two blocks from the same genesis, the one fork choice
+/// prefers at equal work first.
+async fn two_chains() -> (Vec<Block>, Vec<Block>) {
+    let (a, b) = (chain(2).await, chain(2).await);
+    if lattice_block_tree::fork_choice_prefers_block(&ids(&a)[0], &ids(&b)[0]) {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+/// The block the node mines on, which is also the tip it answers.
+async fn mined_on(running: &RunningHost) -> String {
+    let (_, next) = block(&running.handle).await;
+    let parent = next.parent.unwrap().0.raw_cid;
+    for route in ["/status", "/api/chain/info"] {
+        let (_, answer) = running.handle.request(route, Value::Null).await.unwrap();
+        assert_eq!(answer["tipCID"], parent, "{route}");
+        assert_eq!(answer["height"], (next.height - 1).to_string(), "{route}");
+    }
+    parent
+}
+#[tokio::test(flavor = "current_thread")]
+async fn it_mines_on_the_block_it_has_while_a_heavier_ones_body_is_missing() {
+    let (heavier, held) = two_chains().await;
+    let (wanted, have) = (ids(&heavier), ids(&held));
+    let dir = tempfile::tempdir().unwrap();
+    let running = start(config(dir.path())).await.unwrap();
+    let (first, sent) = (held[0].clone(), heavier.clone());
+    inspect(&running.handle, move |host| {
+        for block in &sent {
+            deliver(host, block, false);
+        }
+        deliver(host, &first, true);
+        arrive(host, &[first]);
+    })
+    .await;
+    let executed = have[0].clone();
+    until(&running, "the held block is not executed", move |host| {
+        host.chain.tree().is_executed(&executed)
+    })
+    .await;
+    assert_eq!(mined_on(&running).await, have[0]);
+    inspect(&running.handle, move |host| {
+        for block in &heavier {
+            deliver(host, block, true);
+        }
+        arrive(host, &heavier);
+    })
+    .await;
+    let executed = wanted[1].clone();
+    until(&running, "the heavier chain is not executed", move |host| {
+        host.chain.tree().is_executed(&executed)
+    })
+    .await;
+    assert_eq!(mined_on(&running).await, wanted[1]);
+    stop(running).await;
+}
+#[tokio::test(flavor = "current_thread")]
+async fn a_header_that_makes_an_executed_branch_heavier_moves_what_it_mines_on() {
+    let (preferred, other) = two_chains().await;
+    let (first, second) = (ids(&preferred)[0].clone(), ids(&other)[0].clone());
+    let dir = tempfile::tempdir().unwrap();
+    let running = start(config(dir.path())).await.unwrap();
+    for (block, cid) in [(&other[0], &second), (&preferred[0], &first)] {
+        let (block, cid) = (block.clone(), cid.clone());
+        inspect(&running.handle, move |host| {
+            deliver(host, &block, true);
+            arrive(host, &[block]);
+        })
+        .await;
+        until(&running, "a block is not executed", move |host| {
+            host.chain.tree().is_executed(&cid)
+        })
+        .await;
+    }
+    assert_eq!(mined_on(&running).await, first);
+    inspect(&running.handle, move |host| deliver(host, &other[1], false)).await;
+    assert_eq!(mined_on(&running).await, second);
+    stop(running).await;
+}

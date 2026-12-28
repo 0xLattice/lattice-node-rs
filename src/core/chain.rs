@@ -97,6 +97,11 @@ impl RootChainCore {
     pub fn tree(&self) -> &ChainTree {
         &self.tree
     }
+    /// What the node mines on and answers from: the heaviest executed tip,
+    /// which is off the best chain while a block of that has no body here.
+    pub fn act_on_tip(&self) -> String {
+        self.tree.heaviest_executed_tip(&Default::default())
+    }
     pub fn sync(&self) -> &HeaderSync {
         &self.sync
     }

@@ -153,6 +153,7 @@ impl HeaderSync {
             self.cursors.insert(peer.key.clone(), cursor.clone());
             turn.cursors.insert(peer.key.clone(), cursor);
             state.taken = 0;
+            state.read_to_end = false;
             state.holes.clear();
             state.requested = 0;
             state.data = None;
@@ -171,6 +172,9 @@ impl HeaderSync {
             if !applied(&item.entry) {
                 state.holes.push(item);
             }
+        }
+        if page.request_id != 0 && !page.has_more && !state.more {
+            state.read_to_end = true;
         }
         self.advance_cursor(peer, applied, &mut turn);
         self.pump(peer, now, false, lacks, &mut turn);

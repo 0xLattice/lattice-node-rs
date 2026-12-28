@@ -64,7 +64,8 @@ cookie intact. SIGINT and SIGTERM stop the HTTP listener and host.
 ## Current RPC surface
 
 - `GET /health`: unauthenticated process health.
-- `GET /status`: executed tip, height and current host status.
+- `GET /status`: the fields of `/health`, `version`, `startedAt` and `sync`
+  ([What a chain waits on](#what-a-chain-waits-on)).
 - `GET /hosted-chains`: hosted child paths in parent-first order.
 - `POST /hosted-chains`: replace the hosted configuration using `hostChain`,
   `premineTo`, `genesisTransactions`, `chainPeer`, and `policyModule` arrays,
@@ -112,6 +113,34 @@ exact allowlist: permitted origins receive CORS preflight/responses but still
 need the cookie. No authentication challenge is emitted, matching the Swift
 client compatibility rule. JSON parsing uses the existing Swift-compatible
 wire decoder (including first-value duplicate-key semantics).
+
+## What a chain waits on
+
+`waiting`, in `/health` and `/status`, says why the block after the tip is not
+executed: `body of <CID>: <reason>`. It is absent when nothing holds it up.
+
+`sync`, in `/status`, holds what the chain's last step left:
+
+| Field | Meaning |
+|---|---|
+| `pendingHeaders` | Headers received and not yet weighed. |
+| `headersAwaitingProof` | Child-chain headers waiting for a proof that weighs them. |
+| `bodyWindow` | Blocks the node asks to execute next. |
+| `bodiesRequested` | Bodies asked for that have not arrived. |
+| `bodiesUnavailable` | Window blocks whose last fetch failed. |
+| `bodiesParked` | Window blocks whose fetch failed at least once. |
+| `awaitingParentFacts` | Blocks that need a block of the parent chain this node has not executed. |
+| `jobsQueued` | The chain's jobs waiting for a worker. |
+| `tipAdvancedAt` | When the tip last moved, in unix seconds, as this process saw it. |
+| `secondsSinceTipAdvanced` | The time since then. |
+| `blockedOn` | What the tip waits on: `atTip`, `headers`, `proofs`, `parent`, `bodies`, `bodiesUnavailable`, `execution` or `stalled`. |
+| `headersSynced` | Whether a peer's whole log has been weighed since the node started. |
+| `synced` | Whether the chain has caught up since the node started. |
+
+A chain whose `bestHeaderHeight` is above its `height` and whose tip has not
+moved for long is stuck, and `blockedOn` says on what. `stalled` means that
+nothing is under way for the next block; it should not last. A node with no
+peers never reports `synced`: it has no one to compare with.
 
 ## Evidence and limits
 

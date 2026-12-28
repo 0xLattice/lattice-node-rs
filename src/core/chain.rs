@@ -1,7 +1,7 @@
 //! Root-chain orchestration over the actual durable store. Events return network
 //! and body effects only after any resulting cursor/fact transaction succeeds.
 use super::{
-    body::{BodyEffect, BodyPipeline},
+    body::{BODY_RETRY_BASE, BODY_RETRY_CAP, BodyEffect, BodyPipeline},
     headers::{HeaderEffect, HeaderTurn, RootHeaderPool},
     stream::*,
     sync::*,
@@ -79,17 +79,17 @@ impl RootChainCore {
         self.headers.declined = DeclinedSet::default();
         self.headers.refresh_finality(&self.tree);
     }
-    pub(crate) fn body_distances(&self) -> std::collections::BTreeMap<String, usize> {
+    pub(crate) fn body_window(&self) -> Vec<String> {
         super::body::body_window(&self.tree, self.body_window)
-            .into_iter()
-            .enumerate()
-            .map(|(n, cid)| (cid, n))
-            .collect()
     }
-    pub(crate) fn acquisition_frontier(&self) -> std::collections::BTreeSet<String> {
-        super::body::next_to_connect(&self.tree, self.body_window)
-            .into_iter()
-            .collect()
+    pub(crate) fn progress(&self) -> super::progress::Progress<'_> {
+        super::progress::Progress {
+            tree: &self.tree,
+            sync: &self.sync,
+            bodies: &self.bodies,
+            pending_headers: self.headers.pending.entries().len(),
+            headers_awaiting_proof: 0,
+        }
     }
     pub fn holds_backlog(&self) -> bool {
         self.bodies.holds_backlog(&self.tree)
@@ -355,7 +355,8 @@ impl RootChainCore {
         self.finish(SyncTurn::default(), now)
     }
     pub fn body_unavailable(&mut self, cid: &str, now: i64) -> ChainEffects {
-        self.bodies.park_unavailable(cid, now, 1000, 60000);
+        self.bodies
+            .park_unavailable(cid, now, BODY_RETRY_BASE, BODY_RETRY_CAP);
         self.finish(SyncTurn::default(), now)
     }
 }

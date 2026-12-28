@@ -217,6 +217,8 @@ struct Host {
     genesis: String,
     /// When this node started, in unix seconds.
     started_at: f64,
+    /// Each hosted chain's one-way sync latches and last tip move.
+    seen: BTreeMap<Vec<String>, health::Seen>,
     /// The published template digest and what it was computed from.
     digest: (String, String),
     ledger: super::serving::ServingLedger,
@@ -458,6 +460,7 @@ async fn start_inner(
         network,
         genesis: config.genesis_cid,
         started_at: now() as f64 / 1000.,
+        seen: Default::default(),
         digest: Default::default(),
         ledger,
         last_ledger_save: std::time::Instant::now(),
@@ -488,7 +491,8 @@ async fn start_inner(
         host.network.stop().await;
         return Err(error);
     }
-    host.publish_health();
+    let windows = host.body_windows();
+    host.publish_health(&windows);
     let handle = HostHandle {
         health,
         commands,
@@ -618,24 +622,9 @@ impl Host {
             self.cancel_abandoned_fetches().await?;
             self.cancel_abandoned_templates();
             self.drain().await?;
-            let mut next = self.chain.acquisition_frontier();
-            for path in self.levels.ordered() {
-                next.extend(self.levels.get(&path).unwrap().acquisition_frontier());
-            }
-            self.network.prioritize_acquisitions(next);
-            let mut distances = self.chain.body_distances();
-            for path in self.levels.ordered() {
-                if let Some(core) = self.levels.get(&path) {
-                    for (cid, distance) in core.body_distances() {
-                        distances
-                            .entry(cid)
-                            .and_modify(|d| *d = (*d).min(distance))
-                            .or_insert(distance);
-                    }
-                }
-            }
-            self.content_cache.lock().unwrap().order(distances);
-            self.publish_health();
+            let windows = self.body_windows();
+            self.order_acquisitions(&windows);
+            self.publish_health(&windows);
             self.maintain_retention();
             self.maintain_discovery().await?;
             tokio::select! {
@@ -1380,9 +1369,7 @@ impl Host {
             return Ok(());
         }
         if route == "/status" {
-            let digest = self.template_digest();
-            let tip = self.mining.state().tip_cid();
-            let _=reply.send((200,json!({"phase":"active","chainPath":["Nexus"],"nexusGenesisCID":self.genesis,"tipCID":tip,"height":self.chain.tree().height(tip).unwrap_or(0).to_string(),"revision":self.chain.tree().current_revision().to_string(),"mempoolCount":self.mining.state().mempool().count(),"mempoolBytes":self.mining.state().mempool().byte_count(),"templateDigest":digest,"version":env!("CARGO_PKG_VERSION"),"startedAt":self.started_at,"bestHeaderHeight":self.chain.tree().height(self.chain.tree().canonical_tip()).unwrap_or(0).to_string()})));
+            let _ = reply.send((200, self.root_status()));
             return Ok(());
         }
         if self.replies.len() >= 128 {

@@ -184,6 +184,8 @@ pub struct InFlightFetch {
 pub struct PeerSync {
     pub stream: Option<InFlightStream>,
     pub more: bool,
+    /// Its log was read to an answer that said nothing more follows.
+    pub read_to_end: bool,
     pub taken: u64,
     pub holes: Vec<StreamEntry>,
     pub requested: u64,
@@ -200,6 +202,7 @@ impl Default for PeerSync {
         Self {
             stream: None,
             more: false,
+            read_to_end: false,
             taken: 0,
             holes: vec![],
             requested: 0,

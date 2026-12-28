@@ -4,6 +4,7 @@ pub mod chain;
 pub mod headers;
 pub mod mempool;
 pub mod pending;
+pub mod progress;
 pub mod stream;
 pub mod sync;
 pub mod wire;

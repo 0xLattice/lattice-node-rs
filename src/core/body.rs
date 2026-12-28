@@ -5,6 +5,15 @@ use lattice_block_tree::{
 use std::collections::{BTreeMap, BTreeSet};
 /// Blocks connected in one job, whose writes wait for the disk together.
 pub const CONNECT_BATCH: usize = 32;
+/// The wait after a body's first failed fetch; each further one doubles it,
+/// up to the cap. Milliseconds.
+pub const BODY_RETRY_BASE: i64 = 1_000;
+pub const BODY_RETRY_CAP: i64 = 60_000;
+/// The wait after `attempts` failed fetches.
+pub(super) fn retry_wait(attempts: u32, base: i64, cap: i64) -> i64 {
+    let multiplier = 1i64 << attempts.saturating_sub(1).min(20);
+    base.max(0).saturating_mul(multiplier).min(cap.max(0))
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Parked {
     pub not_before: i64,
@@ -29,7 +38,7 @@ pub enum BodyEffect {
     /// Blocks each built on the one before.
     Connect(Vec<ConnectJob>),
 }
-fn by_weight(tree: &ChainTree, mut hashes: Vec<String>) -> Vec<String> {
+pub(super) fn by_weight(tree: &ChainTree, mut hashes: Vec<String>) -> Vec<String> {
     hashes.sort_by(|a, b| {
         tree.subtree_work(b)
             .cmp(&tree.subtree_work(a))
@@ -95,10 +104,18 @@ pub fn body_window(tree: &ChainTree, count: usize) -> Vec<String> {
     result
 }
 pub fn next_to_connect(tree: &ChainTree, count: usize) -> Vec<String> {
-    body_window(tree, count)
-        .into_iter()
-        .filter(|h| tree.parent(h).is_none_or(|p| tree.is_executed(p)))
+    connectable(tree, &body_window(tree, count))
+        .cloned()
         .collect()
+}
+/// The blocks of `window` whose parent is executed.
+pub fn connectable<'a>(
+    tree: &'a ChainTree,
+    window: &'a [String],
+) -> impl Iterator<Item = &'a String> {
+    window
+        .iter()
+        .filter(|h| tree.parent(h).is_none_or(|p| tree.is_executed(p)))
 }
 pub fn connect_distances(tree: &ChainTree, count: usize) -> BTreeMap<String, u64> {
     let window = body_window(tree, count);
@@ -191,12 +208,10 @@ impl BodyPipeline {
             .map(|p| p.attempts)
             .unwrap_or(0)
             .saturating_add(1);
-        let multiplier = 1i64 << attempts.saturating_sub(1).min(20);
-        let wait = base.max(0).saturating_mul(multiplier).min(cap.max(0));
         self.parked.insert(
             cid.into(),
             Parked {
-                not_before: now.saturating_add(wait),
+                not_before: now.saturating_add(retry_wait(attempts, base, cap)),
                 attempts,
             },
         );

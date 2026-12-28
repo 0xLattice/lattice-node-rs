@@ -1,7 +1,7 @@
 //! Hosted child levels over durable facts. Parent observations are borrowed for
 //! one turn; proof of work never substitutes for executed parent continuity.
 use super::{
-    body::BodyPipeline,
+    body::{BODY_RETRY_BASE, BODY_RETRY_CAP, BodyPipeline},
     chain::{ChainEffects, RootChainCore},
     stream::*,
     sync::*,
@@ -147,17 +147,17 @@ impl ChildChainCore {
                     super::finality::past(&self.tree, height, self.header_config.finality)
                 }))
     }
-    pub(crate) fn body_distances(&self) -> BTreeMap<String, usize> {
+    pub(crate) fn body_window(&self) -> Vec<String> {
         super::body::body_window(&self.tree, self.body_window)
-            .into_iter()
-            .enumerate()
-            .map(|(n, cid)| (cid, n))
-            .collect()
     }
-    pub(crate) fn acquisition_frontier(&self) -> std::collections::BTreeSet<String> {
-        super::body::next_to_connect(&self.tree, self.body_window)
-            .into_iter()
-            .collect()
+    pub(crate) fn progress(&self) -> super::progress::Progress<'_> {
+        super::progress::Progress {
+            tree: &self.tree,
+            sync: &self.sync,
+            bodies: &self.bodies,
+            pending_headers: self.pending.entries().len(),
+            headers_awaiting_proof: self.proofs.awaiting.len(),
+        }
     }
     pub fn holds_backlog(&self) -> bool {
         self.bodies.holds_backlog(&self.tree)
@@ -446,7 +446,8 @@ impl ChildChainCore {
         self.finish(SyncTurn::default(), now)
     }
     pub fn body_unavailable(&mut self, cid: &str, now: i64) -> ChainEffects {
-        self.bodies.park_unavailable(cid, now, 1000, 60000);
+        self.bodies
+            .park_unavailable(cid, now, BODY_RETRY_BASE, BODY_RETRY_CAP);
         self.finish(SyncTurn::default(), now)
     }
     /// Re-derive work from the current parent and wake only genuinely satisfied

@@ -1,13 +1,33 @@
 //! Immutable read snapshots: HTTP never enters the command queue or replays the
 //! journal. Publication follows completed actor work and durable recovery.
 use super::*;
-use crate::core::work::TemplateError;
+use crate::core::{
+    body::connectable,
+    progress::{Latches, SyncStatus},
+    work::TemplateError,
+};
 use lattice_block_tree::ChainTree;
 use std::sync::RwLock;
 
+/// What one chain answers: `/health`, and the `sync` of `/status`.
+#[derive(Clone, Default)]
+struct Published {
+    health: Value,
+    sync: SyncStatus,
+}
+/// What this process has seen of a hosted chain.
+#[derive(Default)]
+pub(super) struct Seen {
+    latches: Latches,
+    tip: String,
+    tip_advanced_at: Option<f64>,
+    /// Caught up as its last step left it: what its children ask of it.
+    caught_up: bool,
+}
+type Windows = BTreeMap<Vec<String>, Vec<String>>;
 #[derive(Clone, Default)]
 pub(super) struct PublishedHealth(
-    Arc<RwLock<BTreeMap<String, Value>>>,
+    Arc<RwLock<BTreeMap<String, Published>>>,
     Arc<std::sync::atomic::AtomicUsize>,
     Arc<tokio::sync::watch::Sender<String>>,
 );
@@ -19,20 +39,26 @@ impl PublishedHealth {
             .map_or_else(|| "Nexus".into(), |(_, value)| value.into_owned());
         // Deliberately exact: an unhosted path, even with retained facts, is 404.
         match self.0.read().unwrap().get(&path).cloned() {
-            Some(value) => (200, value),
+            Some(chain) => (200, chain.health),
             None => (404, json!({"error":{"message":"unknownChain"}})),
         }
     }
 }
-fn snapshot(tree: &ChainTree, path: &[String], genesis: &str, count: usize, bytes: usize) -> Value {
-    let tip = tree.heaviest_executed_tip(&BTreeSet::new());
+fn snapshot(
+    tree: &ChainTree,
+    tip: &str,
+    path: &[String],
+    genesis: &str,
+    count: usize,
+    bytes: usize,
+) -> Value {
     let mut value = json!({
         "phase":if tip.is_empty() {"awaitingGenesis"} else {"active"},
         "chainPath":path,"nexusGenesisCID":genesis,
         "mempoolCount":count,"mempoolBytes":bytes
     });
     if !tip.is_empty() {
-        value["height"] = json!(tree.height(&tip).unwrap_or(0).to_string());
+        value["height"] = json!(tree.height(tip).unwrap_or(0).to_string());
         value["tipCID"] = json!(tip);
     }
     if let Some(height) = tree.height(tree.canonical_tip()) {
@@ -101,46 +127,146 @@ impl Host {
         }
         self.digest.1.clone()
     }
-    pub(super) fn publish_health(&mut self) {
+    /// Every hosted chain's body window.
+    pub(super) fn body_windows(&self) -> Windows {
+        let mut windows = Windows::from([(vec!["Nexus".into()], self.chain.body_window())]);
+        for path in self.levels.ordered() {
+            let window = self.levels.get(&path).unwrap().body_window();
+            windows.insert(path, window);
+        }
+        windows
+    }
+    /// Blocks that can connect next are fetched first, and fetched bodies are
+    /// kept in the order their connects need them.
+    pub(super) fn order_acquisitions(&mut self, windows: &Windows) {
+        let mut next = BTreeSet::new();
+        let mut distances = BTreeMap::new();
+        for (path, window) in windows {
+            let tree = match self.levels.get(path) {
+                Some(level) => level.tree(),
+                None => self.chain.tree(),
+            };
+            next.extend(connectable(tree, window).cloned());
+            for (distance, cid) in window.iter().enumerate() {
+                distances
+                    .entry(cid.clone())
+                    .and_modify(|d: &mut usize| *d = (*d).min(distance))
+                    .or_insert(distance);
+            }
+        }
+        self.network.prioritize_acquisitions(next);
+        self.content_cache.lock().unwrap().order(distances);
+    }
+    /// This chain's jobs waiting for a worker.
+    fn jobs_queued(&self, path: &[String]) -> usize {
+        self.queue
+            .iter()
+            .filter(|work| match work {
+                Work::RootConnect(_) | Work::Mining(_) => path.len() == 1,
+                Work::ChildConnect(of, _) | Work::ChildMining(of, _) => of == path,
+                _ => false,
+            })
+            .count()
+    }
+    /// Moves the chain's latches and tip time, and returns what it answers.
+    fn observe(&mut self, path: &[String], window: &[String]) -> Published {
+        let level = self.levels.get(path);
+        let (progress, pool) = match level {
+            Some(level) => (
+                level.progress(),
+                self.child_mining.get(path).map(|m| m.core.state()),
+            ),
+            None => (self.chain.progress(), Some(self.mining.state())),
+        };
+        let (parent_weighed, parent_caught_up) = match self.seen.get(&path[..path.len() - 1]) {
+            Some(parent) => (
+                parent.latches.headers_synced,
+                parent.latches.synced && parent.caught_up,
+            ),
+            None => (true, true),
+        };
+        let tip = progress.tree.heaviest_executed_tip(&BTreeSet::new());
+        let (mut sync, waiting) = progress.status(&tip, window, parent_weighed);
+        let before = self.seen.get(path);
+        let latches = progress.latched(
+            before.map_or_else(Latches::default, |seen| seen.latches),
+            &tip,
+            parent_caught_up,
+        );
+        let caught_up = latches.synced && progress.caught_up(&tip, parent_caught_up);
+        let tip_advanced_at = match before {
+            Some(seen) if seen.tip == tip => seen.tip_advanced_at,
+            _ => (!tip.is_empty()).then(|| now() as f64 / 1000.),
+        };
+        sync.jobs_queued = self.jobs_queued(path);
+        sync.tip_advanced_at = tip_advanced_at;
+        sync.headers_synced = latches.headers_synced;
+        sync.synced = latches.synced;
+        let mut health = snapshot(
+            progress.tree,
+            &tip,
+            path,
+            &self.genesis,
+            pool.map_or(0, |p| p.mempool().count()),
+            pool.map_or(0, |p| p.mempool().byte_count()),
+        );
+        if let Some(waiting) = waiting {
+            health["waiting"] = json!(waiting);
+        }
+        self.seen.insert(
+            path.to_vec(),
+            Seen {
+                latches,
+                tip,
+                tip_advanced_at,
+                caught_up,
+            },
+        );
+        Published { health, sync }
+    }
+    pub(super) fn publish_health(&mut self, windows: &Windows) {
         let digest = self.template_digest();
         self.health.2.send_if_modified(|published| {
             let changed = *published != digest;
             *published = digest;
             changed
         });
-        let pool = self.mining.state().mempool();
-        let mut values = BTreeMap::from([(
-            "Nexus".into(),
-            snapshot(
-                self.chain.tree(),
-                &["Nexus".into()],
-                &self.genesis,
-                pool.count(),
-                pool.byte_count(),
-            ),
-        )]);
-        for path in self.levels.ordered() {
-            let pool = self
-                .child_mining
-                .get(&path)
-                .map(|m| m.core.state().mempool());
-            values.insert(
-                path.join("/"),
-                snapshot(
-                    self.levels.get(&path).unwrap().tree(),
-                    &path,
-                    &self.genesis,
-                    pool.map_or(0, |p| p.count()),
-                    pool.map_or(0, |p| p.byte_count()),
-                ),
-            );
-        }
+        self.seen.retain(|path, _| windows.contains_key(path));
+        // A path sorts after its parent, whose latches it reads.
+        let values = windows
+            .iter()
+            .map(|(path, window)| (path.join("/"), self.observe(path, window)))
+            .collect();
         // Compute first; readers hold this lock only to clone a small DTO.
         *self.health.0.write().unwrap() = values;
         self.health.1.store(
             self.network.peers().len(),
             std::sync::atomic::Ordering::Relaxed,
         );
+    }
+    /// `/status`: what the chain's last step published, and this process.
+    pub(super) fn status(&self, path: &[String]) -> Option<Value> {
+        let Published { health, mut sync } = self
+            .health
+            .0
+            .read()
+            .unwrap()
+            .get(&path.join("/"))
+            .cloned()?;
+        sync.seconds_since_tip_advanced = sync
+            .tip_advanced_at
+            .map(|at| (now() as f64 / 1000. - at).max(0.));
+        let mut value = health;
+        value["version"] = json!(env!("CARGO_PKG_VERSION"));
+        value["startedAt"] = json!(self.started_at);
+        value["sync"] = json!(sync);
+        Some(value)
+    }
+    pub(super) fn root_status(&mut self) -> Value {
+        let mut value = self.status(&["Nexus".into()]).unwrap_or_default();
+        value["templateDigest"] = json!(self.template_digest());
+        value["revision"] = json!(self.chain.tree().current_revision().to_string());
+        value
     }
 }
 
@@ -167,17 +293,22 @@ impl HostHandle {
     /// Root operator metrics from published state, never the actor mailbox.
     pub fn metrics(&self, process_start_time: f64) -> String {
         let values = self.health.0.read().unwrap();
-        let root = values.get("Nexus");
-        let height = |field: &str| {
-            root.and_then(|v| v[field].as_str())
-                .and_then(|v| v.parse().ok())
-        };
+        let height = |chain: &Published, field: &str| chain.health[field].as_str()?.parse().ok();
         super::super::metrics::render(&super::super::metrics::Sample {
-            chain_path: &["Nexus".into()],
-            validated_height: height("height"),
-            weighed_height: height("bestHeaderHeight"),
+            chains: values
+                .iter()
+                .map(|(path, chain)| super::super::metrics::Chain {
+                    path,
+                    validated_height: height(chain, "height"),
+                    weighed_height: height(chain, "bestHeaderHeight"),
+                    sync: &chain.sync,
+                })
+                .collect(),
             peers: self.health.1.load(std::sync::atomic::Ordering::Relaxed),
-            mempool_transactions: root.and_then(|v| v["mempoolCount"].as_u64()).unwrap_or(0),
+            mempool_transactions: values
+                .get("Nexus")
+                .and_then(|chain| chain.health["mempoolCount"].as_u64())
+                .unwrap_or(0),
             process_start_time,
         })
     }
@@ -248,7 +379,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(tree.canonical_tip(), cid("b"));
-        let value = snapshot(&tree, &path, &cid("g"), 3, 99);
+        let tip = tree.heaviest_executed_tip(&BTreeSet::new());
+        let value = snapshot(&tree, &tip, &path, &cid("g"), 3, 99);
         assert_eq!(value["tipCID"], cid("a2"));
         assert_eq!(value["height"], "2");
         assert_eq!(value["bestHeaderHeight"], "1");
@@ -260,17 +392,19 @@ mod tests {
     fn exact_hosted_scopes_are_independent_of_actor_capacity() {
         let path = vec!["Nexus".into(), "Alpha".into()];
         let empty = ChainTree::empty(ChainRuntimeContext::new(path.clone(), None).unwrap());
-        let value = snapshot(&empty, &path, &cid("g"), 0, 0);
+        let value = snapshot(&empty, "", &path, &cid("g"), 0, 0);
         assert_eq!(value["phase"], "awaitingGenesis");
         assert!(value.get("height").is_none());
         assert!(value.get("tipCID").is_none());
         assert!(value.get("bestHeaderHeight").is_none());
         let published = PublishedHealth::default();
-        published
-            .0
-            .write()
-            .unwrap()
-            .insert("Nexus/Alpha".into(), value.clone());
+        published.0.write().unwrap().insert(
+            "Nexus/Alpha".into(),
+            Published {
+                health: value.clone(),
+                ..Default::default()
+            },
+        );
         let (commands, _unpolled_actor) = mpsc::channel(1);
         commands.try_send(Command::Shutdown).unwrap();
         let handle = HostHandle {

@@ -181,3 +181,133 @@ async fn a_nonce_that_only_meets_a_child_mines_the_child() {
     handle.shutdown().await;
     running.task.await.unwrap().unwrap();
 }
+/// A peer's proof of more work on a block the child left takes the child back
+/// to it, though this node let its body go.
+#[tokio::test(flavor = "current_thread")]
+async fn a_child_moves_between_siblings_whose_bodies_are_not_kept() {
+    let (dir, running) = fixture_row_with_retention(
+        9,
+        RetentionPolicy {
+            state: StateRetention::All,
+            bodies: BodyRetention::None,
+        },
+    )
+    .await;
+    let handle = &running.handle;
+    let spec = dir.path().join("spec.json");
+    std::fs::write(
+        &spec,
+        json!({"maxNumberOfTransactionsPerBlock":1000,"maxStateGrowth":100000,"maxBlockSize":1000000,
+            "premine":1,"targetBlockTime":1000,"initialReward":10,"halvingInterval":1000,"halfLife":120,
+            "wasmPolicies":[]})
+        .to_string(),
+    )
+    .unwrap();
+    let owner = inspect(handle, |host| host.genesis.clone()).await;
+    // Blocks this fast make the root harder than a new child.
+    for _ in 0..40 {
+        let (issued, mut block) = template(handle, json!({"recipients":[]})).await;
+        search(&mut block, Block::has_valid_pow);
+        submit(handle, &issued, &block).await;
+    }
+    let hosted = json!({"hostChain":[format!("Nexus/Alpha={}", spec.display())],
+        "premineTo":[format!("Nexus/Alpha={owner}")]});
+    let (code, answer) = handle.request("POST /hosted-chains", hosted).await.unwrap();
+    assert_eq!(code, 200, "{answer}");
+    let child = || async {
+        let route = "/status?chainPath=Nexus%2FAlpha";
+        let status = handle.request(route, Value::Null).await.unwrap().1;
+        status["tipCID"].as_str().map(str::to_owned)
+    };
+    // Works on `issued` until the child's tip changes, a new nonce each time,
+    // none of them good enough for the root, which would retire the work.
+    let work = |issued: Value, mut block: Block, from: u64| async move {
+        let before = child().await;
+        let target: UInt256 = serde_json::from_value(issued["searchTarget"].clone()).unwrap();
+        let mut nonce = from;
+        for _ in 0..40 {
+            loop {
+                nonce += 1;
+                block.nonce = nonce;
+                if !block.has_valid_pow() && block.pow_hash() <= target.0 {
+                    break;
+                }
+            }
+            submit(handle, &issued, &block).await;
+            for _ in 0..10 {
+                let now = child().await;
+                if now != before {
+                    return (now, nonce);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        panic!("the child's tip never moved from {before:?}");
+    };
+    let (issued, block) = template(handle, json!({"recipients":[]})).await;
+    work(issued, block, 0).await;
+    let first = template(handle, json!({"recipients":[]})).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let second = template(handle, paying(b"another")).await;
+    let (one, _) = work(first.0.clone(), first.1.clone(), 0).await;
+    let (two, _) = work(second.0, second.1, 0).await;
+    assert_ne!(one, two);
+    let left = one.clone().unwrap();
+    let held = inspect(handle, move |host| {
+        // The issued work holds it too.
+        host.template_content.clear();
+        host.storage.sweep().unwrap();
+        host.storage.fetch_volume(&left).is_some()
+    })
+    .await;
+    assert!(!held, "the body is still here");
+    inspect(handle, move |host| {
+        let path = ["Nexus".to_owned(), "Alpha".to_owned()];
+        let mut carrier = first.1;
+        let children = carrier.children.node.as_deref().unwrap().clone();
+        let child = children["Alpha"].0.node.as_deref().unwrap().clone();
+        for _ in 0..8 {
+            let from = carrier.nonce + 1;
+            carrier.nonce = (from..)
+                .find(|nonce| {
+                    carrier.nonce = *nonce;
+                    carrier.pow_hash() <= child.target.0
+                })
+                .unwrap();
+            let cid = content_id(&carrier).unwrap();
+            let source = BTreeMap::from([
+                (cid.clone(), lattice_cashew::cbor::encode(&carrier).unwrap()),
+                (
+                    carrier.children.raw_cid.clone(),
+                    lattice_cashew::cbor::encode(&children).unwrap(),
+                ),
+                (
+                    children["Alpha"].0.raw_cid.clone(),
+                    lattice_cashew::cbor::encode(&child).unwrap(),
+                ),
+            ]);
+            let proof =
+                lattice_block_tree::ChildBlockProof::generate(&cid, "Alpha", &source).unwrap();
+            let grandchildren = child.children.node.as_deref().unwrap();
+            let level = host.levels.get_mut(&path).unwrap();
+            let effects = level
+                .admit_header(&child, grandchildren, None, &proof, now())
+                .unwrap();
+            host.queue.push_back(Work::Child(path.to_vec(), effects));
+        }
+    })
+    .await;
+    timeout(Duration::from_secs(5), async {
+        while child().await != one {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the child does not go back");
+    // Every read follows it in the same step.
+    let route = "/api/chain/info?chainPath=Nexus%2FAlpha";
+    let (_, info) = handle.request(route, Value::Null).await.unwrap();
+    assert_eq!(info["tipCID"].as_str(), one.as_deref());
+    handle.shutdown().await;
+    running.task.await.unwrap().unwrap();
+}

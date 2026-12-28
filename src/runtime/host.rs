@@ -552,8 +552,8 @@ impl Host {
         )?
         .transactions)
     }
-    /// Those of a block the chain left; none when its body is no longer held.
-    fn returned_transactions(&self, cid: &str) -> anyhow::Result<Vec<Transaction>> {
+    /// A block's transactions; none when its body is no longer held.
+    fn held_transactions(&self, cid: &str) -> anyhow::Result<Vec<Transaction>> {
         match self.transactions(cid) {
             Err(error) if missing_content(&error) => Ok(vec![]),
             transactions => transactions,
@@ -565,52 +565,46 @@ impl Host {
         if tip == old {
             return Ok(());
         }
-        let mut old_path = BTreeSet::new();
-        let mut at = Some(old.as_str());
-        while let Some(cid) = at {
-            old_path.insert(cid.to_owned());
-            at = self.chain.tree().parent(cid);
-        }
-        let mut entered = vec![];
-        let mut at = tip.clone();
-        while !old_path.contains(&at) {
-            entered.push(at.clone());
-            let Some(parent) = self.chain.tree().parent(&at) else {
-                break;
-            };
-            at = parent.into();
-        }
-        let common = at;
-        let mut left = vec![];
-        let mut at = old;
-        while at != common {
-            left.push(at.clone());
-            let Some(parent) = self.chain.tree().parent(&at) else {
-                break;
-            };
-            at = parent.into();
-        }
-        let mut confirmed = BTreeSet::new();
-        for cid in entered {
-            for tx in self.returned_transactions(&cid)? {
-                confirmed.insert(content_id(&tx)?);
+        let moved = self.tip_move(self.chain.tree(), &old, tip)?;
+        self.event(MiningEvent::TipMoved(moved))
+    }
+    /// What a pool learns when its chain's tip goes from `old` to `tip`.
+    fn tip_move(
+        &self,
+        tree: &lattice_block_tree::ChainTree,
+        old: &str,
+        tip: String,
+    ) -> anyhow::Result<TipMove> {
+        let height = |at: Option<&str>| at.and_then(|cid| tree.height(cid));
+        let (mut left, mut confirmed) = (vec![], BTreeSet::new());
+        let (mut back, mut on) = (Some(old), Some(tip.as_str()));
+        while back != on {
+            let (behind, ahead) = (height(back), height(on));
+            if let Some(cid) = back.filter(|_| behind >= ahead) {
+                left.push(cid.to_owned());
+                back = tree.parent(cid);
+            }
+            if let Some(cid) = on.filter(|_| ahead >= behind) {
+                for tx in self.held_transactions(cid)? {
+                    confirmed.insert(content_id(&tx)?);
+                }
+                on = tree.parent(cid);
             }
         }
         let mut returned = vec![];
         for cid in left.iter().rev() {
             returned.extend(
-                self.returned_transactions(cid)?
+                self.held_transactions(cid)?
                     .into_iter()
                     .filter(|tx| content_id(tx).is_ok_and(|cid| !confirmed.contains(&cid))),
             );
         }
-        self.event(MiningEvent::TipMoved(TipMove {
+        Ok(TipMove {
             tip_cid: tip,
             confirmed,
             returned,
             left,
-        }))?;
-        self.refresh_child_mining()
+        })
     }
     async fn run(mut self, mut input: mpsc::Receiver<Command>) -> anyhow::Result<()> {
         let mut timer = tokio::time::interval(std::time::Duration::from_millis(250));
@@ -872,6 +866,7 @@ impl Host {
             let Some(work) = self.queue.pop_front() else {
                 // A header alone can make an executed branch the heavier one.
                 self.tip_changed()?;
+                self.refresh_child_mining()?;
                 if self.queue.is_empty() {
                     break;
                 }
@@ -1121,7 +1116,7 @@ impl Host {
                     }
                     MiningEffect::ReturnTransactions { left, carried } => {
                         for cid in left {
-                            for tx in self.returned_transactions(&cid)? {
+                            for tx in self.held_transactions(&cid)? {
                                 if !carried.contains(&content_id(&tx)?) {
                                     self.event(MiningEvent::TransactionReceived(
                                         tx,

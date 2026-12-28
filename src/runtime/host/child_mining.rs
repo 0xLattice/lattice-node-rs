@@ -13,82 +13,29 @@ impl Host {
             }
             let parent = self.child_parent(&path)?;
             let parent_tip = parent.heaviest_executed_tip(&BTreeSet::new());
-            if let Some(mining) = self.child_mining.get(&path) {
-                if mining.core.state().tip_cid() == tip && mining.parent_tip == parent_tip {
+            let old = match self.child_mining.get(&path) {
+                Some(mining)
+                    if mining.core.state().tip_cid() == tip && mining.parent_tip == parent_tip =>
+                {
                     continue;
                 }
-                let old = mining.core.state().tip_cid().to_owned();
-                let mut ancestry = BTreeSet::new();
-                let mut at = Some(old.as_str());
-                while let Some(cid) = at {
-                    ancestry.insert(cid.to_owned());
-                    at = tree.parent(cid);
-                }
-                let mut entered = vec![];
-                let mut at = tip.clone();
-                while !ancestry.contains(&at) {
-                    entered.push(at.clone());
-                    let Some(parent) = tree.parent(&at) else {
-                        break;
-                    };
-                    at = parent.into();
-                }
-                let common = at;
-                let mut left = vec![];
-                let mut at = old;
-                while at != common {
-                    left.push(at.clone());
-                    let Some(parent) = tree.parent(&at) else {
-                        break;
-                    };
-                    at = parent.into();
-                }
-                let mut confirmed = BTreeSet::new();
-                for cid in entered {
-                    for tx in self.returned_transactions(&cid)? {
-                        confirmed.insert(content_id(&tx)?);
-                    }
-                }
-                let mut returned = vec![];
-                for cid in left.iter().rev() {
-                    returned.extend(
-                        self.transactions(cid)?
-                            .into_iter()
-                            .filter(|tx| content_id(tx).is_ok_and(|cid| !confirmed.contains(&cid))),
-                    );
-                }
-                let spec = self
-                    .block(&tip)?
-                    .spec
-                    .0
-                    .resolve(self.storage.as_ref(), None)?
-                    .node
-                    .as_deref()
-                    .unwrap()
-                    .clone();
+                mining => mining.map(|m| m.core.state().tip_cid().to_owned()),
+            };
+            // Every block carries its chain's spec.
+            let Some(spec) = tree
+                .header_snapshot(&tip)
+                .and_then(|block| tree.held_spec(&block.spec_cid))
+                .cloned()
+            else {
+                continue;
+            };
+            if let Some(old) = old {
+                let moved = self.tip_move(tree, &old, tip)?;
                 let mining = self.child_mining.get_mut(&path).unwrap();
-                let effects = mining.core.move_tip_with_spec(
-                    TipMove {
-                        tip_cid: tip,
-                        confirmed,
-                        returned,
-                        left,
-                    },
-                    spec,
-                    now(),
-                )?;
+                let effects = mining.core.move_tip_with_spec(moved, spec, now())?;
                 mining.parent_tip = parent_tip;
                 self.enqueue_child_mining(&path, effects);
             } else {
-                let spec = self
-                    .block(&tip)?
-                    .spec
-                    .0
-                    .resolve(self.storage.as_ref(), None)?
-                    .node
-                    .as_deref()
-                    .unwrap()
-                    .clone();
                 let state = MiningState::new(
                     tip,
                     Some(spec),
@@ -185,7 +132,7 @@ impl Host {
             }
             MiningEffect::ReturnTransactions { left, carried } => {
                 for cid in left {
-                    for tx in self.returned_transactions(&cid)? {
+                    for tx in self.held_transactions(&cid)? {
                         if !carried.contains(&content_id(&tx)?) {
                             self.receive_transaction(tx, TransactionOrigin::Returned)?;
                         }

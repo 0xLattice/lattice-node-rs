@@ -174,7 +174,20 @@ impl ContentSource for Session {
         Ok(bytes)
     }
 }
+/// The block that work is built on or connected to, without what it links to.
+/// Its header record is enough: its body may have been let go.
+pub(super) struct Base {
+    pub cid: String,
+    bytes: Vec<u8>,
+}
+impl Base {
+    pub(super) fn new(cid: &str, block: &Block) -> Result<Self, lattice_cashew::Error> {
+        let (cid, bytes) = (cid.to_owned(), lattice_cashew::cbor::encode(block)?);
+        Ok(Self { cid, bytes })
+    }
+}
 pub(super) struct Source<'a> {
+    pub base: Option<&'a Base>,
     pub snapshot: &'a lattice_volume_broker::DiskReadSnapshot,
     pub session: &'a Session,
 }
@@ -187,7 +200,10 @@ impl ContentSource for Source<'_> {
         {
             Ok(mut entries) => match entries.remove(cid) {
                 Some(bytes) => Ok(bytes),
-                None => self.session.fetch(cid),
+                None => match self.base.filter(|base| base.cid == cid) {
+                    Some(base) => Ok(base.bytes.clone()),
+                    None => self.session.fetch(cid),
+                },
             },
             Err(error) => {
                 *self.session.failure.lock().unwrap() = Some(error.into());
@@ -197,6 +213,21 @@ impl ContentSource for Source<'_> {
     }
 }
 impl Host {
+    /// The parent of a block about to be connected, when it is held.
+    pub(super) fn connection_base(
+        &self,
+        tree: &lattice_block_tree::ChainTree,
+        block: &str,
+    ) -> anyhow::Result<Option<Base>> {
+        let Some(parent) = tree.parent(block) else {
+            return Ok(None);
+        };
+        match self.block(parent) {
+            Ok(block) => Ok(Some(Base::new(parent, &block)?)),
+            Err(error) if missing_content(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
     pub(super) async fn acquire_dependency(&mut self, request: Request) -> anyhow::Result<()> {
         if request.reply.is_closed() {
             return Ok(());

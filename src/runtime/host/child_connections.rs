@@ -5,6 +5,7 @@ pub(super) struct Task {
     cid: String,
     task: crate::core::levels::ChildExecutionTask,
     session: acquire::Session,
+    base: Option<acquire::Base>,
     content: crate::storage::ConnectionContent,
 }
 pub(super) struct Completion {
@@ -17,6 +18,7 @@ impl Task {
     pub(super) fn run(self) -> Result<Completion, crate::storage::StoreError> {
         let done = self.task.run(
             &acquire::Source {
+                base: self.base.as_ref(),
                 snapshot: self.content.snapshot(),
                 session: &self.session,
             },
@@ -71,11 +73,14 @@ impl Host {
             &id,
             self.connection_pins.remove(&id).unwrap_or_default(),
         );
+        let tree = self.levels.get(&path).unwrap().tree();
+        let base = self.connection_base(tree, job.block_hash())?;
         self.active_child_connections.insert(key);
         Ok(Some(Task {
             path,
             cid: job.block_hash().into(),
             task,
+            base,
             content,
             session: acquire::Session::new(
                 self.acquisition_requests.clone(),

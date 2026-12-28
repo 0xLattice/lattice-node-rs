@@ -1,5 +1,5 @@
 //! Blocks connected in one run, through the actor.
-use super::tests::{block, config, inspect};
+use super::tests::{block, block_paying, config, inspect};
 use super::*;
 use crate::storage::{BodyRetention, RetentionPolicy, StateRetention};
 use std::time::Duration;
@@ -14,11 +14,14 @@ fn mine(block: &mut Block) {
 }
 /// A chain another node mined.
 async fn chain(count: usize) -> Vec<Block> {
+    chain_paying(count, json!([])).await
+}
+async fn chain_paying(count: usize, recipients: Value) -> Vec<Block> {
     let dir = tempfile::tempdir().unwrap();
     let author = start(config(dir.path())).await.unwrap();
     let mut blocks = vec![];
     for _ in 0..count {
-        let (template, block) = block(&author.handle).await;
+        let (template, block) = block_paying(&author.handle, recipients.clone()).await;
         let (_, mined) = author
             .handle
             .request(
@@ -233,9 +236,17 @@ async fn a_run_whose_blocks_were_given_up_meanwhile_leaves_nothing_stuck() {
     }
 }
 /// Two chains of two blocks from the same genesis, the one fork choice
-/// prefers at equal work first.
+/// prefers at equal work first. Each pays its own miner, so their states differ.
 async fn two_chains() -> (Vec<Block>, Vec<Block>) {
-    let (a, b) = (chain(2).await, chain(2).await);
+    let pay = |owner: &[u8]| {
+        let address = lattice_cashew::cid_for_bytes(0x71, owner);
+        json!([{"chainPath":["Nexus"],"address":address}])
+    };
+    let (a, b) = (
+        chain_paying(2, pay(b"one")).await,
+        chain_paying(2, pay(b"other")).await,
+    );
+    assert_ne!(a[0].post_state.0.raw_cid, b[0].post_state.0.raw_cid);
     if lattice_block_tree::fork_choice_prefers_block(&ids(&a)[0], &ids(&b)[0]) {
         (a, b)
     } else {
@@ -293,11 +304,14 @@ async fn it_mines_on_the_block_it_has_while_a_heavier_ones_body_is_missing() {
 async fn a_header_that_makes_an_executed_branch_heavier_moves_what_it_mines_on() {
     let (preferred, other) = two_chains().await;
     let (first, second) = (ids(&preferred)[0].clone(), ids(&other)[0].clone());
-    for bodies in [BodyRetention::All, BodyRetention::None] {
-        let policy = RetentionPolicy {
-            state: StateRetention::All,
-            bodies,
-        };
+    for (state, bodies) in [
+        (StateRetention::All, BodyRetention::All),
+        (StateRetention::All, BodyRetention::None),
+        (StateRetention::Tip, BodyRetention::All),
+        (StateRetention::Tip, BodyRetention::None),
+        (StateRetention::None, BodyRetention::None),
+    ] {
+        let policy = RetentionPolicy { state, bodies };
         let dir = tempfile::tempdir().unwrap();
         let running = start_with_retention(config(dir.path()), policy)
             .await
@@ -316,8 +330,38 @@ async fn a_header_that_makes_an_executed_branch_heavier_moves_what_it_mines_on()
         }
         assert_eq!(mined_on(&running).await, first);
         let header = other[1].clone();
-        inspect(&running.handle, move |host| deliver(host, &header, false)).await;
-        assert_eq!(mined_on(&running).await, second);
+        inspect(&running.handle, move |host| {
+            // What the policy lets go is gone from the disk too.
+            host.storage.sweep().unwrap();
+            deliver(host, &header, false);
+        })
+        .await;
+        let handle = &running.handle;
+        let route = "/mining/templates";
+        let (code, answer) = handle
+            .request(route, json!({"recipients":[]}))
+            .await
+            .unwrap();
+        if state != StateRetention::All {
+            // The state it needs is gone, and no peer has it.
+            assert_eq!(code, 400, "{policy:?}");
+            assert_eq!(answer["error"]["message"], "buildFailed", "{policy:?}");
+            stop(running).await;
+            continue;
+        }
+        assert_eq!(mined_on(&running).await, second, "{policy:?}");
+        // Work it hands out is work it can execute.
+        let (issued, next) = block(handle).await;
+        let work = json!({"workID":issued["workID"],"nonce":next.nonce});
+        let mined = tokio::time::timeout(
+            Duration::from_secs(10),
+            handle.request("/mining/work", work),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{policy:?}: the block is not executed"))
+        .unwrap()
+        .1;
+        assert_eq!(mined["disposition"], "canonicalized", "{policy:?} {mined}");
         stop(running).await;
     }
 }

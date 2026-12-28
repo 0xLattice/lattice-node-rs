@@ -20,6 +20,8 @@ pub(super) struct ConnectionTask {
 /// Its leases are taken in one write, and released in one.
 pub(super) struct ConnectionRun {
     pub(super) blocks: Vec<ConnectionTask>,
+    /// What the first is built on; the others are built on what it produced.
+    base: Option<acquire::Base>,
     content: crate::storage::ConnectionContent,
 }
 pub(super) struct ConnectionRunCompletion {
@@ -55,7 +57,7 @@ impl ConnectionRun {
         let (mut done, mut produced) = (vec![], Produced::default());
         while let Some(mut block) = blocks.next() {
             self.content.own(std::mem::take(&mut block.pins));
-            let verdict = block.run(&produced, &self.content)?;
+            let verdict = block.run(&produced, &self.content, self.base.as_ref())?;
             let next = verdict
                 .accepted_header()
                 .filter(|_| blocks.len() > 0 && began.elapsed() < Self::WORK);
@@ -85,11 +87,13 @@ impl ConnectionTask {
         self,
         produced: &Produced,
         content: &crate::storage::ConnectionContent,
+        base: Option<&acquire::Base>,
     ) -> Result<RootConnectionCompletion, crate::storage::StoreError> {
         let verdict = self.task.run(
             &RunSource {
                 produced,
                 held: acquire::Source {
+                    base,
                     snapshot: content.snapshot(),
                     session: &self.session,
                 },
@@ -191,6 +195,7 @@ impl Host {
             tasks[0].block_hash(),
             vec![],
         );
+        let base = self.connection_base(self.chain.tree(), tasks[0].block_hash())?;
         let mut blocks = vec![];
         for task in tasks {
             // The WAL reader now owns the issued template inputs.
@@ -209,7 +214,11 @@ impl Host {
                 ),
             });
         }
-        Ok(Some(ConnectionRun { blocks, content }))
+        Ok(Some(ConnectionRun {
+            blocks,
+            base,
+            content,
+        }))
     }
     pub(super) fn complete_connection(
         &mut self,
@@ -331,8 +340,11 @@ mod tests {
         }
     }
     pub(super) async fn block(handle: &HostHandle) -> (Value, Block) {
+        block_paying(handle, json!([])).await
+    }
+    pub(super) async fn block_paying(handle: &HostHandle, recipients: Value) -> (Value, Block) {
         let (code, template) = handle
-            .request("/mining/templates", json!({"recipients":[]}))
+            .request("/mining/templates", json!({"recipients":recipients}))
             .await
             .unwrap();
         assert_eq!(code, 200, "{template}");
@@ -800,6 +812,7 @@ mod tests {
             let ConnectionRun {
                 mut blocks,
                 mut content,
+                ..
             } = task;
             let mut block = blocks.remove(0);
             content.own(std::mem::take(&mut block.pins));

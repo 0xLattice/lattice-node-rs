@@ -308,6 +308,12 @@ async fn a_child_moves_between_siblings_whose_bodies_are_not_kept() {
     let route = "/api/chain/info?chainPath=Nexus%2FAlpha";
     let (_, info) = handle.request(route, Value::Null).await.unwrap();
     assert_eq!(info["tipCID"].as_str(), one.as_deref());
+    // It is mined on: its next block is the one after.
+    let (_, next) = template(handle, json!({"recipients":[]})).await;
+    let children = next.children.node.as_deref().unwrap();
+    let child = children["Alpha"].0.node.as_deref().unwrap();
+    let parent = child.parent.as_ref().map(|v| v.0.raw_cid.clone());
+    assert_eq!(parent, one);
     handle.shutdown().await;
     running.task.await.unwrap().unwrap();
 }

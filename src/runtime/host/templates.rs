@@ -3,8 +3,22 @@ use super::*;
 use crate::runtime::merged_template::{ChildTemplateContext, MergedTemplateBuildOutput};
 use crate::runtime::template::TemplateBuildError;
 
+/// Reads the tip's own block from what the actor holds: its body may be gone.
+struct Source<'a> {
+    tip: (&'a str, &'a [u8]),
+    rest: acquire::Source<'a>,
+}
+impl lattice_cashew::ContentSource for Source<'_> {
+    fn fetch(&self, cid: &str) -> Result<Vec<u8>, lattice_cashew::Error> {
+        if cid == self.tip.0 {
+            return Ok(self.tip.1.to_vec());
+        }
+        self.rest.fetch(cid)
+    }
+}
 pub(super) struct TemplateTask {
     session: acquire::Session,
+    tip: Vec<u8>,
     job: TemplateJob,
     anchor: Option<lattice_validation::DifficultyAnchor>,
     contexts: BTreeMap<Vec<String>, ChildTemplateContext>,
@@ -22,9 +36,12 @@ impl TemplateTask {
     pub(super) fn run(self) -> TemplateCompletion {
         let output = super::super::merged_template::build_merged_template(
             &self.job,
-            &acquire::Source {
-                snapshot: self.content.snapshot(),
-                session: &self.session,
+            &Source {
+                tip: (&self.job.tip_cid, &self.tip),
+                rest: acquire::Source {
+                    snapshot: self.content.snapshot(),
+                    session: &self.session,
+                },
             },
             now(),
             self.anchor,
@@ -65,12 +82,16 @@ impl Host {
             return Ok(None);
         }
         // A tip the chain has left may be swept by now: no block builds there.
-        let contexts = match self.child_templates(&job.tip_cid) {
+        let read = self.block(&job.tip_cid).and_then(|tip| {
+            let contexts = self.child_templates(&tip)?;
+            Ok((lattice_cashew::cbor::encode(&tip)?, contexts))
+        });
+        let (tip, contexts) = match read {
             Err(error) if missing_content(&error) => {
                 self.event(MiningEvent::TemplateBuilt(Box::new(job), None))?;
                 return Ok(None);
             }
-            contexts => contexts?,
+            read => read?,
         };
         let anchor = self.chain.tree().difficulty_anchor(&job.tip_cid).map(|a| {
             lattice_validation::DifficultyAnchor {
@@ -93,6 +114,7 @@ impl Host {
             .insert(job.id, (job.clone(), Arc::downgrade(&session.cancelled)));
         Ok(Some(TemplateTask {
             session,
+            tip,
             content,
             job,
             contexts,

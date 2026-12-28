@@ -381,12 +381,12 @@ impl Host {
     }
     pub(super) fn child_templates(
         &self,
-        root_tip: &str,
+        root_tip: &Block,
     ) -> anyhow::Result<BTreeMap<Vec<String>, super::super::merged_template::ChildTemplateContext>>
     {
         use super::super::merged_template::ChildTemplateContext;
         let mut entering =
-            BTreeMap::from([(vec!["Nexus".to_owned()], self.block(root_tip)?.post_state)]);
+            BTreeMap::from([(vec!["Nexus".to_owned()], root_tip.post_state.clone())]);
         let mut contexts = BTreeMap::new();
         let unmined = self.unmined_children();
         for path in self.levels.ordered() {
@@ -401,11 +401,7 @@ impl Host {
             });
             let previous = selected
                 .as_ref()
-                .map(|s| {
-                    Header::<Block>::from_cid(&s.cid)?
-                        .resolve(self.storage.as_ref(), None)
-                        .map(Volume)
-                })
+                .map(|s| anyhow::Ok(Volume::new(self.block(&s.cid)?)?))
                 .transpose()?;
             if let Some(previous) = &previous
                 && !selected.as_ref().unwrap().below_act_on_tip

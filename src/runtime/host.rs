@@ -536,13 +536,16 @@ impl Host {
             let _ = reply.send(value);
         }
     }
+    /// A block without what it links to. Its header record outlives its body.
     fn block(&self, cid: &str) -> anyhow::Result<Block> {
-        Ok(Header::<Block>::from_cid(cid)?
-            .resolve(self.storage.as_ref(), None)?
-            .node
-            .as_deref()
-            .unwrap()
-            .clone())
+        match Header::<Block>::from_cid(cid)?.resolve(self.storage.as_ref(), None) {
+            Ok(header) => Ok(header.node.as_deref().unwrap().clone()),
+            Err(error @ lattice_cashew::Error::MissingContent(_)) => {
+                let kept = self.storage.journal().header(cid)?;
+                Ok(kept.map(|(block, _)| block).ok_or(error)?)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
     fn transactions(&self, cid: &str) -> anyhow::Result<Vec<Transaction>> {
         Ok(lattice_validation::resolve_transaction_content(

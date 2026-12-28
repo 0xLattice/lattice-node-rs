@@ -1,6 +1,7 @@
 //! Blocks connected in one run, through the actor.
 use super::tests::{block, config, inspect};
 use super::*;
+use crate::storage::{BodyRetention, RetentionPolicy, StateRetention};
 use std::time::Duration;
 
 fn mine(block: &mut Block) {
@@ -292,22 +293,31 @@ async fn it_mines_on_the_block_it_has_while_a_heavier_ones_body_is_missing() {
 async fn a_header_that_makes_an_executed_branch_heavier_moves_what_it_mines_on() {
     let (preferred, other) = two_chains().await;
     let (first, second) = (ids(&preferred)[0].clone(), ids(&other)[0].clone());
-    let dir = tempfile::tempdir().unwrap();
-    let running = start(config(dir.path())).await.unwrap();
-    for (block, cid) in [(&other[0], &second), (&preferred[0], &first)] {
-        let (block, cid) = (block.clone(), cid.clone());
-        inspect(&running.handle, move |host| {
-            deliver(host, &block, true);
-            arrive(host, &[block]);
-        })
-        .await;
-        until(&running, "a block is not executed", move |host| {
-            host.chain.tree().is_executed(&cid)
-        })
-        .await;
+    for bodies in [BodyRetention::All, BodyRetention::None] {
+        let policy = RetentionPolicy {
+            state: StateRetention::All,
+            bodies,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let running = start_with_retention(config(dir.path()), policy)
+            .await
+            .unwrap();
+        for (block, cid) in [(&other[0], &second), (&preferred[0], &first)] {
+            let (block, cid) = (Block::clone(block), cid.clone());
+            inspect(&running.handle, move |host| {
+                deliver(host, &block, true);
+                arrive(host, &[block]);
+            })
+            .await;
+            until(&running, "a block is not executed", move |host| {
+                host.chain.tree().is_executed(&cid)
+            })
+            .await;
+        }
+        assert_eq!(mined_on(&running).await, first);
+        let header = other[1].clone();
+        inspect(&running.handle, move |host| deliver(host, &header, false)).await;
+        assert_eq!(mined_on(&running).await, second);
+        stop(running).await;
     }
-    assert_eq!(mined_on(&running).await, first);
-    inspect(&running.handle, move |host| deliver(host, &other[1], false)).await;
-    assert_eq!(mined_on(&running).await, second);
-    stop(running).await;
 }

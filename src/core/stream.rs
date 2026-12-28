@@ -44,6 +44,8 @@ pub struct HeaderSync {
     next_request: u64,
     next_token: u64,
     pub config: StreamConfig,
+    headers_synced: bool,
+    held: bool,
 }
 #[derive(Debug)]
 pub struct HeaderResponseWork {
@@ -65,6 +67,73 @@ impl HeaderSync {
             next_request: 1,
             next_token: 1,
             config,
+            headers_synced: false,
+            held: false,
+        }
+    }
+    /// Whether a peer's whole log has been weighed since the start. One-way,
+    /// never persisted.
+    pub fn headers_synced(&self) -> bool {
+        self.headers_synced
+    }
+    /// Whether some peer's log is read to its end and weighed now. Only the
+    /// log of a peer that runs this chain counts: any other answers with an
+    /// empty log of no id.
+    pub fn has_read_a_log(&self) -> bool {
+        self.peers.iter().any(|(peer, state)| {
+            state.read_to_end
+                && !state.more
+                && state.holes.is_empty()
+                && self
+                    .cursors
+                    .get(&peer.key)
+                    .is_some_and(|c| !c.log_id.is_empty())
+        })
+    }
+    /// Run after every step. What was weighed before the first whole log was
+    /// not relayed, so the last entry is: a subscriber pulls what it lacks.
+    pub fn latch_headers_synced(&mut self, tree: &ChainTree, turn: &mut SyncTurn) {
+        if self.headers_synced || tree.canonical_tip().is_empty() || !self.has_read_a_log() {
+            return;
+        }
+        self.headers_synced = true;
+        let last = self.log.count().saturating_sub(1);
+        let (entries, _) = self.log.page(last, 1, self.config.max_page_bytes);
+        self.push(entries, false, turn);
+    }
+    /// Whether this child chain leaves its peers' logs unread, until its
+    /// parent chain has weighed a whole one. It answers them all the same.
+    pub fn held(&self) -> bool {
+        self.held
+    }
+    pub fn hold(&mut self) {
+        self.held = true;
+    }
+    pub fn release(&mut self, now: i64) -> SyncTurn {
+        let mut turn = SyncTurn::default();
+        self.held = false;
+        for peer in self.peers.keys().cloned().collect::<Vec<_>>() {
+            self.request_stream(&peer, now, &mut turn);
+        }
+        turn
+    }
+    fn push(&mut self, entries: Vec<StreamEntry>, has_more: bool, turn: &mut SyncTurn) {
+        if entries.is_empty() {
+            return;
+        }
+        for (peer, state) in self.peers.iter_mut().filter(|(_, s)| s.subscribed) {
+            turn.effects.push(SyncEffect::Send(
+                peer.clone(),
+                SyncMessage::Stream(StreamPage {
+                    request_id: 0,
+                    log_id: self.log.id.clone(),
+                    entries: entries.clone(),
+                    has_more,
+                }),
+            ));
+            // A cut push has the peer pull the rest: it is subscribed again
+            // once a pull reaches the end.
+            state.subscribed = !has_more;
         }
     }
     fn request_id(&mut self) -> Option<u64> {
@@ -97,7 +166,11 @@ impl HeaderSync {
         }
     }
     fn request_stream(&mut self, peer: &PeerId, now: i64, turn: &mut SyncTurn) {
-        let Some(state) = self.peers.get(peer).filter(|p| p.stream.is_none()) else {
+        let Some(state) = self
+            .peers
+            .get(peer)
+            .filter(|p| p.stream.is_none() && !self.held)
+        else {
             return;
         };
         let taken = state.taken;
@@ -127,7 +200,7 @@ impl HeaderSync {
         lacks: impl Fn(&LogEntry) -> bool,
     ) -> SyncTurn {
         let mut turn = SyncTurn::default();
-        let Some(state) = self.peers.get_mut(peer) else {
+        let Some(state) = self.peers.get_mut(peer).filter(|_| !self.held) else {
             return turn;
         };
         let reset = self
@@ -527,11 +600,13 @@ impl HeaderSync {
         turn
     }
     /// Publish only batches already committed by the host's persistence barrier.
-    /// A truncated push removes the subscription until the peer pulls to the tail.
+    /// Until a peer's whole log is weighed, what is appended is history the
+    /// peers have: only this node's `own` blocks are pushed.
     pub fn publish_durable(
         &mut self,
         batches: &[BlockImportBatch],
         is_root: bool,
+        own: bool,
     ) -> Result<SyncTurn, &'static str> {
         let mut next = self.log.clone();
         let start = next.count();
@@ -542,24 +617,8 @@ impl HeaderSync {
             next.page(start, self.config.max_headers, self.config.max_page_bytes);
         self.log = next;
         let mut turn = SyncTurn::default();
-        if entries.is_empty() {
-            return Ok(turn);
-        }
-        for (peer, state) in &mut self.peers {
-            if state.subscribed {
-                turn.effects.push(SyncEffect::Send(
-                    peer.clone(),
-                    SyncMessage::Stream(StreamPage {
-                        request_id: 0,
-                        log_id: self.log.id.clone(),
-                        entries: entries.clone(),
-                        has_more,
-                    }),
-                ));
-                if has_more {
-                    state.subscribed = false;
-                }
-            }
+        if self.headers_synced || own {
+            self.push(entries, has_more, &mut turn);
         }
         Ok(turn)
     }

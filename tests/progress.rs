@@ -4,7 +4,7 @@ use lattice_block_tree::{
 };
 use lattice_node::core::{
     body::{BODY_RETRY_BASE, BODY_RETRY_CAP, BodyPipeline, body_window},
-    progress::{Latches, Progress},
+    progress::Progress,
     stream::*,
     sync::*,
 };
@@ -157,12 +157,12 @@ fn only_a_whole_log_of_a_peer_that_runs_the_chain_counts() {
             has_more,
         };
         sync.receive_page(&peer, page, 0, |_| !holes, |_| true);
-        let latched =
-            |tip| progress(&tree, &sync, &bodies).latched(Latches::default(), &cid(tip), true);
-        assert!(!latched("b").synced, "behind");
-        let at_tip = latched("c");
-        assert_eq!(at_tip.headers_synced, at_tip.synced);
-        at_tip.synced
+        sync.latch_headers_synced(&tree, &mut SyncTurn::default());
+        let progress = progress(&tree, &sync, &bodies);
+        assert!(!progress.synced(false, &cid("b"), true), "behind");
+        let at_tip = progress.synced(false, &cid("c"), true);
+        assert_eq!(at_tip, sync.headers_synced());
+        at_tip
     };
     assert!(read("log", false, false));
     assert!(!read("log", true, false), "more follows");

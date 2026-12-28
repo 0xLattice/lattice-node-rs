@@ -41,16 +41,9 @@ pub struct SyncStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seconds_since_tip_advanced: Option<f64>,
     pub blocked_on: &'static str,
+    /// A peer's whole log has been weighed since the start.
     pub headers_synced: bool,
-    pub synced: bool,
-}
-
-/// One-way while the process runs, never persisted.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Latches {
-    /// A peer's whole log has been weighed.
-    pub headers_synced: bool,
-    /// And the chain has caught up.
+    /// And the chain has caught up. One-way, never persisted.
     pub synced: bool,
 }
 
@@ -85,7 +78,10 @@ impl Progress<'_> {
                 .keys()
                 .filter(|cid| self.awaits_parent(cid))
                 .count(),
-            blocked_on: if tip != self.tree.canonical_tip() {
+            headers_synced: self.sync.headers_synced(),
+            blocked_on: if self.sync.held() {
+                "parent"
+            } else if tip != self.tree.canonical_tip() {
                 after_tip
                     .or(next.first().copied())
                     .map_or("stalled", |cid| self.waits_on(cid))
@@ -138,30 +134,13 @@ impl Progress<'_> {
             "stalled"
         }
     }
-    /// The latches, as this chain leaves them now. Only the log of a peer
-    /// that runs this chain counts: any other answers with an empty log of no
-    /// id. A body no peer has had for long does not hold `synced` back.
-    pub fn latched(&self, before: Latches, tip: &str, parent_caught_up: bool) -> Latches {
-        if before.synced {
-            return before;
-        }
-        let read = self.sync.peers.iter().any(|(peer, state)| {
-            state.read_to_end
-                && !state.more
-                && state.holes.is_empty()
-                && self
-                    .sync
-                    .cursors
-                    .get(&peer.key)
-                    .is_some_and(|c| !c.log_id.is_empty())
-        });
-        if !read || self.tree.canonical_tip().is_empty() {
-            return before;
-        }
-        Latches {
-            headers_synced: true,
-            synced: self.caught_up(tip, parent_caught_up),
-        }
+    /// Whether the chain has caught up since the start, given that it had
+    /// `before`. A body no peer has had for long does not hold it back.
+    pub fn synced(&self, before: bool, tip: &str, parent_caught_up: bool) -> bool {
+        before
+            || self.sync.headers_synced()
+                && self.sync.has_read_a_log()
+                && self.caught_up(tip, parent_caught_up)
     }
     /// Whether the executed tip is the best tip, or the heaviest whose bodies
     /// can be had.

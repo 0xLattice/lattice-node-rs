@@ -74,6 +74,9 @@ impl Host {
             .as_ref()
             .map(|b| b.chain_path.clone())
             .unwrap_or_default();
+        if matches!(origin, TransactionOrigin::Peer(_)) && !self.takes_peer_transactions(&path) {
+            return Ok(());
+        }
         if path == ["Nexus"] {
             return self.event(MiningEvent::TransactionReceived(tx, origin));
         }

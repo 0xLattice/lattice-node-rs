@@ -396,11 +396,14 @@ impl ChildChainCore {
                 });
                 let mut complete = true;
                 for (id, _) in proofs {
-                    match self.admit_header(
+                    // No announcer: mined here, or all of them left since. The
+                    // latter costs one early push.
+                    match self.admit(
                         &header.block,
                         children,
                         header.spec.as_ref(),
                         &header.proofs[id],
+                        header.announcers.is_empty(),
                         now,
                     ) {
                         Ok(turn) => append(&mut effects, turn),

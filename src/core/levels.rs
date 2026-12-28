@@ -178,15 +178,21 @@ impl ChildChainCore {
         }
         self.finality_height = height;
     }
-    fn finish(&mut self, sync: SyncTurn, now: i64) -> ChainEffects {
+    fn finish(&mut self, mut sync: SyncTurn, now: i64) -> ChainEffects {
         self.refresh_finality();
+        self.sync.latch_headers_synced(&self.tree, &mut sync);
         ChainEffects {
             sync: sync.effects,
             headers: vec![],
             bodies: self.bodies.schedule(&self.tree, self.body_window, 1, now),
         }
     }
-    fn published(&mut self, admitted: HeaderImport, now: i64) -> Result<ChainEffects, StoreError> {
+    fn published(
+        &mut self,
+        admitted: HeaderImport,
+        own: bool,
+        now: i64,
+    ) -> Result<ChainEffects, StoreError> {
         self.refresh_finality();
         let mut next = self.sync.clone();
         let mut turn = match admitted {
@@ -194,7 +200,7 @@ impl ChildChainCore {
                 for cid in &update.weighed {
                     self.bodies.wake_parent(&self.tree, cid);
                 }
-                next.publish_durable(&update.batches, false)
+                next.publish_durable(&update.batches, false, own)
                     .map_err(|e| StoreError::Corrupt(e.into()))?
             }
             HeaderImport::Duplicate => SyncTurn::default(),
@@ -210,6 +216,13 @@ impl ChildChainCore {
         self.persist_cursors(&turn.cursors)?;
         self.sync = next;
         Ok(self.finish(turn, now))
+    }
+    pub(crate) fn hold_peers(&mut self) {
+        self.sync.hold();
+    }
+    pub(crate) fn release_peers(&mut self, now: i64) -> ChainEffects {
+        let turn = self.sync.release(now);
+        self.finish(turn, now)
     }
     pub fn peer_ready(&mut self, peer: PeerId, now: i64) -> ChainEffects {
         self.bodies.provider_joined();
@@ -343,6 +356,17 @@ impl ChildChainCore {
         proof: &ChildBlockProof,
         now: i64,
     ) -> Result<ChainEffects, StoreError> {
+        self.admit(block, children, spec, proof, false, now)
+    }
+    fn admit(
+        &mut self,
+        block: &Block,
+        children: &FlatDictionary<BlockHeader>,
+        spec: Option<&ChainSpec>,
+        proof: &ChildBlockProof,
+        own: bool,
+        now: i64,
+    ) -> Result<ChainEffects, StoreError> {
         let admitted = if block.parent.is_none() {
             self.storage.import_child_genesis_header(
                 &mut self.tree,
@@ -366,7 +390,7 @@ impl ChildChainCore {
                 &self.journal_log_id,
             )?
         };
-        self.published(admitted, now)
+        self.published(admitted, own, now)
     }
     pub(crate) fn wanted_bodies(&self) -> BTreeSet<String> {
         let mut wanted: BTreeSet<_> = super::body::body_window(&self.tree, self.body_window)
@@ -395,7 +419,7 @@ impl ChildChainCore {
         match result {
             Ok(admitted) => {
                 self.bodies.completed(cid);
-                self.published(admitted, now)
+                self.published(admitted, false, now)
             }
             Err(StoreError::ParentAnchor(ParentAnchorFailure::Required(link))) => {
                 self.bodies.await_parent(
@@ -737,7 +761,7 @@ impl ChildChainCore {
                     &self.journal_log_id,
                 )?;
                 self.bodies.completed(cid);
-                self.published(HeaderImport::Applied(update), now)
+                self.published(HeaderImport::Applied(update), false, now)
             }
         }
     }

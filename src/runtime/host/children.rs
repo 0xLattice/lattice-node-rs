@@ -25,6 +25,23 @@ impl Host {
         self.refresh_child_mining()?;
         Ok(())
     }
+    fn parent_headers_synced(&self, path: &[String]) -> bool {
+        match self.levels.get(&path[..path.len() - 1]) {
+            Some(parent) => parent.sync().headers_synced(),
+            None => self.chain.sync().headers_synced(),
+        }
+    }
+    /// A child chain reads its peers' logs once its parent has weighed a whole
+    /// one: a child block's work is committed in the parent's. It does not
+    /// wait for the parent to execute what it weighed.
+    pub(super) fn release_children(&mut self) {
+        for path in self.levels.ordered() {
+            if self.levels.get(&path).unwrap().sync().held() && self.parent_headers_synced(&path) {
+                let effects = self.levels.get_mut(&path).unwrap().release_peers(now());
+                self.queue.push_back(Work::Child(path, effects));
+            }
+        }
+    }
     pub(super) fn child_peer_changed(&mut self, peer: &PeerId) {
         for path in self.levels.ordered() {
             let hosted = self.network.peers_hosting(&path).contains(peer);
@@ -341,7 +358,11 @@ impl Host {
             ) {
                 failure = Some(error);
             }
+            let hold = self.levels.get(&path).is_some() && !self.parent_headers_synced(&path);
             if let Some(level) = self.levels.get_mut(&path) {
+                if hold {
+                    level.hold_peers();
+                }
                 level.set_finality_window(self.finality.window(&path));
             }
         }

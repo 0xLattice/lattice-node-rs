@@ -1,11 +1,7 @@
 //! Immutable read snapshots: HTTP never enters the command queue or replays the
 //! journal. Publication follows completed actor work and durable recovery.
 use super::*;
-use crate::core::{
-    body::connectable,
-    progress::{Latches, SyncStatus},
-    work::TemplateError,
-};
+use crate::core::{body::connectable, progress::SyncStatus, work::TemplateError};
 use lattice_block_tree::ChainTree;
 use std::sync::RwLock;
 
@@ -18,7 +14,7 @@ struct Published {
 /// What this process has seen of a hosted chain.
 #[derive(Default)]
 pub(super) struct Seen {
-    latches: Latches,
+    synced: bool,
     tip: String,
     tip_advanced_at: Option<f64>,
     /// Caught up as its last step left it: what its children ask of it.
@@ -127,6 +123,11 @@ impl Host {
         }
         self.digest.1.clone()
     }
+    /// Whether the chain has caught up since the start. Until then a peer's
+    /// transaction is ignored: its verdict would be read on a tip about to move.
+    pub(super) fn takes_peer_transactions(&self, path: &[String]) -> bool {
+        self.seen.get(path).is_some_and(|seen| seen.synced)
+    }
     /// Every hosted chain's body window.
     pub(super) fn body_windows(&self) -> Windows {
         let mut windows = Windows::from([(vec!["Nexus".into()], self.chain.body_window())]);
@@ -180,24 +181,19 @@ impl Host {
         };
         // A root has no parent to wait for.
         let parent = self.seen.get(&path[..path.len() - 1]);
-        let parent_caught_up = parent.is_none_or(|p| p.latches.synced && p.caught_up);
+        let parent_caught_up = parent.is_none_or(|p| p.synced && p.caught_up);
         let tip = progress.tree.heaviest_executed_tip(&BTreeSet::new());
         let (mut sync, waiting) = progress.status(&tip, window);
         let before = self.seen.get(path);
-        let latches = progress.latched(
-            before.map_or_else(Latches::default, |seen| seen.latches),
-            &tip,
-            parent_caught_up,
-        );
-        let caught_up = latches.synced && progress.caught_up(&tip, parent_caught_up);
+        let synced = progress.synced(before.is_some_and(|b| b.synced), &tip, parent_caught_up);
+        let caught_up = synced && progress.caught_up(&tip, parent_caught_up);
         let tip_advanced_at = match before {
             Some(seen) if seen.tip == tip => seen.tip_advanced_at,
             _ => (!tip.is_empty()).then(|| now() as f64 / 1000.),
         };
         sync.jobs_queued = self.jobs_queued(path);
         sync.tip_advanced_at = tip_advanced_at;
-        sync.headers_synced = latches.headers_synced;
-        sync.synced = latches.synced;
+        sync.synced = synced;
         let mut health = snapshot(
             progress.tree,
             &tip,
@@ -212,7 +208,7 @@ impl Host {
         self.seen.insert(
             path.to_vec(),
             Seen {
-                latches,
+                synced,
                 tip,
                 tip_advanced_at,
                 caught_up,

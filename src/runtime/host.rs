@@ -669,7 +669,12 @@ impl Host {
             }
             NetworkEvent::Message(peer, topic, bytes) => {
                 if topic == super::handshake::TRANSACTION_AVAILABLE {
-                    if let Ok(value) = wire::decode_json_value(&bytes)
+                    // Which chain it is for is known once it is fetched.
+                    if self
+                        .seen
+                        .keys()
+                        .any(|path| self.takes_peer_transactions(path))
+                        && let Ok(value) = wire::decode_json_value(&bytes)
                         && let Some(cid) = value
                             .get("volumeRootCID")
                             .and_then(Value::as_str)
@@ -870,6 +875,7 @@ impl Host {
                 // A header alone can make an executed branch the heavier one.
                 self.tip_changed()?;
                 self.refresh_child_mining()?;
+                self.release_children();
                 if self.queue.is_empty() {
                     break;
                 }

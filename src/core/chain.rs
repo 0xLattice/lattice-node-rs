@@ -114,8 +114,9 @@ impl RootChainCore {
         self.sync.drop_peer(peer);
         self.headers.drop_peer(peer);
     }
-    fn finish(&mut self, turn: SyncTurn, now: i64) -> ChainEffects {
+    fn finish(&mut self, mut turn: SyncTurn, now: i64) -> ChainEffects {
         self.headers.refresh_finality(&self.tree);
+        self.sync.latch_headers_synced(&self.tree, &mut turn);
         ChainEffects {
             sync: turn.effects,
             headers: vec![],
@@ -165,6 +166,7 @@ impl RootChainCore {
         let turn = self.sync.headers_served(peer, token, &self.tree);
         self.finish(turn, now)
     }
+    /// A block this node mined.
     pub fn admit_header(
         &mut self,
         block: &Block,
@@ -182,7 +184,7 @@ impl RootChainCore {
         if let HeaderImport::Applied(update) = admitted {
             turn = self
                 .sync
-                .publish_durable(&update.batches, true)
+                .publish_durable(&update.batches, true, true)
                 .map_err(|e| StoreError::Corrupt(e.into()))?;
         }
         Ok(self.finish(turn, now))
@@ -209,7 +211,7 @@ impl RootChainCore {
                 .import_root_transition(&mut self.tree, verified, &self.sync.log.id)?;
         let turn = if let HeaderImport::Applied(update) = admitted {
             self.sync
-                .publish_durable(&update.batches, true)
+                .publish_durable(&update.batches, true, false)
                 .map_err(|e| StoreError::Corrupt(e.into()))?
         } else {
             SyncTurn::default()
@@ -297,7 +299,7 @@ impl RootChainCore {
             )?;
         }
         let pushed = sync
-            .publish_durable(&turn.facts, true)
+            .publish_durable(&turn.facts, true, false)
             .map_err(|e| StoreError::Corrupt(e.into()))?;
         turn.sync.effects.splice(0..0, pushed.effects);
         self.tree = tree;
@@ -438,7 +440,7 @@ impl RootChainCore {
                 .import_root_rejection(&mut self.tree, rejection, &self.sync.log.id)?;
         let turn = self
             .sync
-            .publish_durable(&update.batches, true)
+            .publish_durable(&update.batches, true, false)
             .map_err(|e| StoreError::Corrupt(e.into()))?;
         self.bodies.completed(&cid);
         Ok(self.finish(turn, now))

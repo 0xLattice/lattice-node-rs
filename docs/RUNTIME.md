@@ -145,6 +145,11 @@ the parent chain, `proofs` a proof of the block's own work. `stalled` means that
 nothing is under way for the next block; it should not last. A node with no
 peers never reports `synced`: it has no one to compare with.
 
+Until `headersSynced`, a chain relays only the blocks this node mined, and its
+child chains leave their peers' logs unread: such a child answers `parent`.
+Until `synced`, transactions announced by peers are ignored. Transactions and
+work submitted to this node's own API are taken at any time.
+
 ## Evidence and limits
 
 `runtime_network` tests exercise real authenticated TCP/hello, a 200KB payload,

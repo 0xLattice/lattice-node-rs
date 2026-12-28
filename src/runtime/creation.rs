@@ -2,7 +2,9 @@
 //! under the host's `specs/`. Hosting its path then mines it from there; a
 //! hosted path without these files is synced from its peers.
 use super::hosted_config::check_premine;
-use crate::config::{Layout, MergedConfig, NEXUS, is_chain_path, remove_durably, write_durably};
+use crate::config::{
+    GENESIS, Layout, MergedConfig, NEXUS, is_chain_path, remove_durably, write_durably,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use lattice_primitives::{ChainSpec, WasmPolicyModule, content_id};
 use serde::Deserialize;
@@ -46,6 +48,11 @@ pub fn create(
     if path == NEXUS || !is_chain_path(path) {
         return Err(invalid(format!("{path} is not a child chain's path")));
     }
+    if path.to_ascii_lowercase().ends_with(GENESIS) {
+        return Err(invalid(format!(
+            "{path}: a chain created here does not end in {GENESIS}"
+        )));
+    }
     if !spec.is_valid() {
         return Err(invalid(format!("{path}: the spec is not valid")));
     }
@@ -57,6 +64,18 @@ pub fn create(
     let answer = |created| Ok(json!({"path": path, "created": created}));
     let files = [".json", ".premine-to", ".genesis.json"];
     let [spec_file, premine_file, genesis_file] = files.map(|kind| layout.spec_file(path, kind));
+    let names = layout
+        .spec_names()
+        .map_err(|why| Refusal::Failed(format!("{why:#}")))?;
+    let name = spec_file.file_name().unwrap_or_default();
+    if names
+        .iter()
+        .any(|other| other != name && other.eq_ignore_ascii_case(name))
+    {
+        return Err(Refusal::Exists(format!(
+            "a chain was created whose path differs from {path} in case only: some disks keep one file for both"
+        )));
+    }
     if let Some(bytes) = read(&spec_file)? {
         // A policy module is named by its content in the spec.
         let same_spec = serde_json::from_slice::<ChainSpec>(&bytes).is_ok_and(|was| was == *spec);
@@ -75,6 +94,15 @@ pub fn create(
     // A spec for a chain followed without one would mine a rival genesis.
     let names: Vec<_> = path.split('/').map(str::to_owned).collect();
     let followed = MergedConfig::load(&layout.root).map_err(|why| invalid(format!("{why:#}")))?;
+    // Not a list of transactions, it is another chain's spec.
+    if let Some(bytes) = read(&genesis_file)?
+        && serde_json::from_slice::<Vec<Value>>(&bytes).is_err()
+    {
+        return Err(Refusal::Exists(format!(
+            "{} is not of a chain {path}",
+            genesis_file.display()
+        )));
+    }
     let held = || {
         holds_blocks(&names).map_err(|why| {
             Refusal::Failed(format!("{path}: whether it is held is not known: {why:#}"))

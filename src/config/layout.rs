@@ -1,7 +1,11 @@
 //! Where a host's files are, under its root: the Swift node's places.
 use super::{NEXUS, Topology};
 use anyhow::{Context, Result};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 
 /// The hosted chains and the files kept for them, as the host reads them.
 #[derive(Clone, Debug, Default)]
@@ -12,6 +16,9 @@ pub struct Hosting {
     pub chain_peer: Vec<String>,
     pub policy_module: Vec<PathBuf>,
 }
+/// What no chain created here ends in: `A.genesis.json` holds the genesis
+/// transactions of `A`.
+pub const GENESIS: &str = ".genesis";
 #[derive(Clone, Debug)]
 pub struct Layout {
     pub root: PathBuf,
@@ -36,6 +43,16 @@ impl Layout {
             .join(super::FRAGMENTS_DIRECTORY)
             .join(format!("{name}.json"))
     }
+    /// The names under `specs/`. A file is looked for among them, not asked
+    /// for: some disks would answer with one that differs in case.
+    pub fn spec_names(&self) -> Result<BTreeSet<OsString>> {
+        match std::fs::read_dir(self.root.join("specs")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+            specs => Ok(specs?
+                .map(|file| Ok(file?.file_name()))
+                .collect::<std::io::Result<_>>()?),
+        }
+    }
     /// A file kept for a chain created here, by its kind.
     pub fn spec_file(&self, chain: &str, suffix: &str) -> PathBuf {
         let name: String = chain
@@ -55,9 +72,10 @@ impl Layout {
     pub fn hosting(&self, topology: &Topology) -> Result<Hosting> {
         let text = |path: &Path| path.to_string_lossy().into_owned();
         let mut hosting = Hosting::default();
+        let names = self.spec_names()?;
         for chain in topology.hosted_chains.iter().flatten() {
             let spec = self.spec_file(chain, ".json");
-            if spec.try_exists()? {
+            if names.contains(spec.file_name().unwrap_or_default()) && !chain.ends_with(GENESIS) {
                 hosting.host_chain.push(format!("{chain}={}", text(&spec)));
                 let recipient = self.spec_file(chain, ".premine-to");
                 if recipient.try_exists()? {

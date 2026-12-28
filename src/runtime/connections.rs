@@ -1,8 +1,14 @@
 //! The connections of a listener others can reach. They are bounded, and each
 //! has a while to ask in, so that strangers holding connections open take
-//! neither the listener for good nor the files the node itself needs. How
+//! neither the listener for good nor the files the node itself needs. While
+//! there is no room for more, each is closed once it has an answer. How
 //! long an answer takes is not bounded here, only how long none of it is taken.
-use axum::Router;
+use axum::{
+    Router,
+    http::{HeaderValue, header::CONNECTION},
+    middleware::map_response,
+    response::Response,
+};
 use hyper::server::conn::http1;
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
@@ -47,6 +53,14 @@ async fn serve_within(
     asking: Duration,
 ) -> io::Result<()> {
     let slots = Arc::new(Semaphore::new(connections));
+    let room = slots.clone();
+    let app = app.layer(map_response(move |mut answer: Response| {
+        if room.available_permits() == 0 {
+            let headers = answer.headers_mut();
+            headers.insert(CONNECTION, HeaderValue::from_static("close"));
+        }
+        std::future::ready(answer)
+    }));
     let under_way = GracefulShutdown::new();
     let mut stopped = pin!(stopped);
     loop {
@@ -203,21 +217,36 @@ mod tests {
     #[tokio::test]
     async fn connections_that_ask_nothing_do_not_keep_others_out() {
         let address = listening(2).await;
-        // One sends its request a byte at a time, one has had its answer.
-        let mut dripping = TcpStream::connect(address).await.unwrap();
-        tokio::spawn(async move {
-            while dripping.write_all(b"G").await.is_ok() {
-                sleep(SHORT / 5).await;
-            }
-        });
-        let mut answered = TcpStream::connect(address).await.unwrap();
-        assert!(ask(&mut answered, "/").await.ends_with("here"));
+        for _ in 0..2 {
+            let mut dripping = TcpStream::connect(address).await.unwrap();
+            tokio::spawn(async move {
+                while dripping.write_all(b"G").await.is_ok() {
+                    sleep(SHORT / 5).await;
+                }
+            });
+        }
+        sleep(SHORT / 5).await;
         let mut third = TcpStream::connect(address).await.unwrap();
         let mut waiting = Box::pin(ask(&mut third, "/"));
         let early = tokio::time::timeout(SHORT / 5, &mut waiting).await;
         assert!(early.is_err(), "no more than two at a time");
         let answer = tokio::time::timeout(SHORT * 10, waiting).await;
         assert!(answer.unwrap().ends_with("here"));
+    }
+    #[tokio::test]
+    async fn one_that_keeps_asking_makes_room_for_others() {
+        let address = listening(1).await;
+        let mut asking = TcpStream::connect(address).await.unwrap();
+        assert!(ask(&mut asking, "/").await.ends_with("here"));
+        let mut other = TcpStream::connect(address).await.unwrap();
+        let waiting = tokio::spawn(async move { ask(&mut other, "/").await });
+        for _ in 0..20 {
+            let request = b"GET / HTTP/1.1\r\nHost: l\r\n\r\n";
+            let _ = asking.write_all(request).await;
+            sleep(SHORT / 5).await;
+        }
+        assert!(waiting.is_finished(), "while the first still asks");
+        assert!(waiting.await.unwrap().ends_with("here"));
     }
     #[tokio::test]
     async fn an_answer_may_take_longer_than_asking_may() {

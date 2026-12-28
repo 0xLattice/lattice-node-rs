@@ -741,6 +741,8 @@ fn a_child_chain_is_created_once_and_mined_when_it_is_hosted() {
         409,
         "a rival genesis"
     );
+    let cased = json!({"path":"Nexus/ALPHA","spec":spec});
+    assert_eq!(create(cased).0, 409, "one file for both on some disks");
     let mut premine = spec.clone();
     premine["premine"] = json!(5);
     let mut policy = spec.clone();
@@ -748,6 +750,7 @@ fn a_child_chain_is_created_once_and_mined_when_it_is_hosted() {
         "abiVersion":1,"scope":"transaction","entrypoint":"validate"}]);
     for wrong in [
         json!({"path":"Nexus/Beta"}),
+        json!({"path":"Nexus/Alpha.genesis","spec":spec}),
         json!({"path":"Nexus","spec":spec}),
         json!({"path":"Nexus//Beta","spec":spec}),
         json!({"path":"Nexus/Beta","spec":premine}),
@@ -763,15 +766,20 @@ fn a_child_chain_is_created_once_and_mined_when_it_is_hosted() {
         .collect();
     assert_eq!(kept, ["Nexus%2FAlpha.json"], "nothing of what was refused");
 
-    let host = json!({"hostedChains":["Nexus/Alpha"]}).to_string();
+    // One followed from its peers never takes the spec of another.
+    let host = json!({"hostedChains":["Nexus/Alpha","Nexus/alpha"]}).to_string();
     let (status, _, config) = call(root, &address, "PUT /config/fragments/operator", "", &host);
     assert_eq!(status, 200, "{config}");
     let mined = |address: &str| {
         let (_, _, work) = call(root, address, "POST /mining/templates", "", "{}");
         let chains = work["chains"].as_array().unwrap();
-        chains
-            .iter()
-            .any(|c| c["chainPath"] == json!(["Nexus", "Alpha"]) && c["height"] == "0")
+        let of = |name| {
+            chains
+                .iter()
+                .any(|c| c["chainPath"] == json!(["Nexus", name]))
+        };
+        assert!(!of("alpha"), "a rival genesis");
+        of("Alpha")
     };
     assert!(mined(&address), "its genesis is offered to miners");
     drop(process);

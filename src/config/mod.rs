@@ -6,7 +6,7 @@ mod layout;
 mod replace;
 mod tree;
 pub use fragments::{BASE_NAME, FRAGMENTS_DIRECTORY, Layer, MergedConfig, valid_fragment_name};
-pub use layout::{Hosting, Layout};
+pub use layout::{GENESIS, Hosting, Layout};
 pub(crate) use replace::replace;
 pub use replace::{remove_durably, write_durably, write_private};
 pub use tree::{ChainSettings, HostedChain, HostedTree};

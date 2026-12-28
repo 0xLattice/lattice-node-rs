@@ -3,6 +3,7 @@ pub mod template;
 
 pub mod network;
 pub mod nexus;
+pub mod operator_config;
 
 pub mod api;
 pub mod host;

@@ -1,5 +1,6 @@
 //! Cookie-authenticated loopback RPC. All non-health routes require the cookie;
 //! browser origins are rejected unless explicitly listed by the operator.
+use super::operator_config::{OperatorConfig, Precondition, Refusal};
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -42,6 +43,10 @@ pub trait RpcBackend: Send + Sync + 'static {
     }
     /// The template digest now and at each change; operator listener only.
     fn mining_events(&self) -> Option<futures_util::stream::BoxStream<'static, String>> {
+        None
+    }
+    /// The host's settings; None where the node was not started from them.
+    fn config(&self) -> Option<Arc<OperatorConfig>> {
         None
     }
     /// Asks the node to stop, as a signal would. False where it cannot.
@@ -158,11 +163,11 @@ async fn dispatch(State(state): State<ApiState>, request: Request) -> Response {
         let mut response = StatusCode::NO_CONTENT.into_response();
         response.headers_mut().insert(
             "access-control-allow-methods",
-            HeaderValue::from_static("GET, HEAD, POST, DELETE"),
+            HeaderValue::from_static("GET, HEAD, POST, PUT, DELETE"),
         );
         response.headers_mut().insert(
             "access-control-allow-headers",
-            HeaderValue::from_static("Authorization, Content-Type"),
+            HeaderValue::from_static("Authorization, Content-Type, If-Match, If-None-Match"),
         );
         response
             .headers_mut()
@@ -178,6 +183,10 @@ async fn dispatch(State(state): State<ApiState>, request: Request) -> Response {
         response
             .headers_mut()
             .insert("vary", HeaderValue::from_static("Origin"));
+        response.headers_mut().insert(
+            "access-control-expose-headers",
+            HeaderValue::from_static("ETag"),
+        );
     }
     response
 }
@@ -233,7 +242,81 @@ async fn authorized(state: &ApiState, request: Request) -> Response {
         }
         return (StatusCode::ACCEPTED, axum::Json(json!({"stopping":true}))).into_response();
     }
+    let config = state.backend.config();
+    if path == "/config" || path.starts_with("/config/") {
+        let Some(config) = config else {
+            return error(
+                StatusCode::CONFLICT,
+                "this node was not started with --root: its configuration is the file it was given",
+            );
+        };
+        return configuration(&config, &path, request).await;
+    }
+    if path == "/hosted-chains"
+        && let Some(config) = config
+    {
+        if method == Method::GET || method == Method::HEAD {
+            return bounded_json(StatusCode::OK, &config.hosted().await, 4 << 20);
+        }
+        return error(
+            StatusCode::CONFLICT,
+            "the hosted chains are the configuration's: change a fragment's hostedChains",
+        );
+    }
     serve(&state.backend, &state.slots, request).await
+}
+async fn configuration(config: &Arc<OperatorConfig>, path: &str, request: Request) -> Response {
+    let answer = |result: Result<Value, Refusal>| match result {
+        Ok(value) => bounded_json(StatusCode::OK, &value, 4 << 20),
+        Err(Refusal::Invalid(why)) => error(StatusCode::BAD_REQUEST, &why),
+        Err(Refusal::NotFound(why)) => error(StatusCode::NOT_FOUND, &why),
+        Err(Refusal::Changed(why)) => error(StatusCode::PRECONDITION_FAILED, &why),
+    };
+    let method = request.method().clone();
+    let read = method == Method::GET || method == Method::HEAD;
+    if path == "/config" && read {
+        return answer(Ok(config.current().await));
+    }
+    let Some(name) = path.strip_prefix("/config/fragments/") else {
+        return match path {
+            "/config" => error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
+            _ => error(StatusCode::NOT_FOUND, "unknown route"),
+        };
+    };
+    let name = name.to_owned();
+    if read {
+        return match config.fragment(&name) {
+            Ok((bytes, version)) => {
+                let headers = [("content-type", "application/json"), ("etag", &version)];
+                (headers, bytes).into_response()
+            }
+            Err(refusal) => answer(Err(refusal)),
+        };
+    }
+    let headers = request.headers().clone();
+    let header = |name| {
+        let value = headers.get(name)?;
+        Some(String::from_utf8_lossy(value.as_bytes()).into_owned())
+    };
+    let condition = Precondition {
+        if_match: header("if-match"),
+        if_none_match: header("if-none-match"),
+    };
+    match method {
+        Method::DELETE => answer(config.delete(name, condition).await),
+        Method::PUT => {
+            let body = to_bytes(request.into_body(), 1 << 20);
+            match tokio::time::timeout(Duration::from_secs(15), body).await {
+                Err(_) => error(StatusCode::REQUEST_TIMEOUT, "request body timed out"),
+                Ok(Err(_)) => error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body exceeds route limit",
+                ),
+                Ok(Ok(bytes)) => answer(config.put(name, bytes.into(), condition).await),
+            }
+        }
+        _ => error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
+    }
 }
 /// Shared bounded transport, called only after the listener's authorization
 /// or explicit public-route allowlist has succeeded.

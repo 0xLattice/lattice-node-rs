@@ -36,14 +36,28 @@ fn refused(root: &Path) -> (i32, String) {
     let said = String::from_utf8(stderr).unwrap();
     (status.code().unwrap(), said)
 }
-fn get(address: &str, path: &str, cookie: &str) -> Value {
+/// A request with `headers` as written, and its answer: status, headers, body.
+fn call(
+    root: &Path,
+    address: &str,
+    request: &str,
+    headers: &str,
+    body: &str,
+) -> (u16, String, Value) {
+    let cookie = std::fs::read_to_string(root.join("chains/Nexus/.cookie")).unwrap();
     let mut stream = TcpStream::connect(address).unwrap();
-    let auth = STANDARD.encode(cookie);
-    write!(stream, "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Basic {auth}\r\n\r\n").unwrap();
+    let (auth, length) = (STANDARD.encode(cookie), body.len());
+    write!(stream, "{request} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Basic {auth}\r\nContent-Length: {length}\r\n{headers}\r\n{body}").unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
-    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-    serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    let status = headers.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, headers.into(), serde_json::from_str(body).unwrap())
+}
+fn get(root: &Path, address: &str, path: &str) -> Value {
+    let (status, _, body) = call(root, address, &format!("GET {path}"), "", "");
+    assert_eq!(status, 200, "{body}");
+    body
 }
 fn free_ports() -> [u16; 3] {
     let held = [(); 3].map(|()| TcpListener::bind("0.0.0.0:0").unwrap());
@@ -85,25 +99,10 @@ fn a_node_starts_from_a_hosts_settings() {
     assert_eq!(port("rpc"), rpc.to_string());
     assert_eq!(port("publicRead"), read.to_string());
     let address = ready["rpc"].as_str().unwrap();
-    let cookie = std::fs::read_to_string(root.join("chains/Nexus/.cookie")).unwrap();
-    let nexus = get(address, "/api/chain/info", &cookie);
+    let nexus = get(root, address, "/api/chain/info");
     assert_eq!(nexus["minRelayFee"], "7", "the later file's: {nexus}");
-    let alpha = get(address, "/api/chain/info?chainPath=Nexus%2FAlpha", &cookie);
+    let alpha = get(root, address, "/api/chain/info?chainPath=Nexus%2FAlpha");
     assert_eq!(alpha["finalityWindow"], "500", "{alpha}");
-    #[cfg(unix)]
-    {
-        // A service manager's reload does not end it.
-        let id = process.0.id().to_string();
-        assert!(
-            Command::new("kill")
-                .args(["-HUP", &id])
-                .status()
-                .unwrap()
-                .success()
-        );
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        get(address, "/status", &cookie);
-    }
     drop(process);
     // The identity is the root's, not the storage's.
     std::fs::remove_dir_all(root.join("chains")).unwrap();
@@ -161,4 +160,147 @@ fn the_swift_nodes_storage_is_refused_and_left_as_it_is() {
     assert!(said.contains("left as it is"), "{said}");
     assert_eq!(std::fs::read(&state).unwrap(), before);
     assert!(!storage.join("volumes.db").exists());
+}
+fn hosted(root: &Path, address: &str) -> Value {
+    get(root, address, "/hosted-chains")
+}
+#[test]
+fn settings_change_while_the_node_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let [listen, rpc, _] = free_ports();
+    write(
+        root,
+        "lattice.json",
+        json!({"listen":listen,"rpc":rpc,"peers":[],"webSocket":0,"hostedChains":["Nexus/Alpha"]}),
+    );
+    let (process, ready) = start(root);
+    let address = ready["rpc"].as_str().unwrap();
+    let operator = "/config/fragments/operator";
+    let put = |headers: &str, body: Value| {
+        call(
+            root,
+            address,
+            &format!("PUT {operator}"),
+            headers,
+            &body.to_string(),
+        )
+    };
+
+    // A chain runs at once; a relay fee waits, and is said to.
+    let (status, _, config) = put(
+        "If-None-Match: *\r\n",
+        json!({"hostedChains":["Nexus/Beta/Gamma"],"minRelayFee":5}),
+    );
+    assert_eq!(status, 200, "{config}");
+    assert_eq!(config["fragments"], json!(["lattice", "operator"]));
+    assert_eq!(config["spec"]["minRelayFee"], 5);
+    assert_eq!(config["status"]["pendingRestart"], json!(["minRelayFee"]));
+    assert_eq!(
+        config["status"]["chains"],
+        json!([
+        {"path":"Nexus/Alpha","from":["lattice"],"actual":"hosted"},
+        {"path":"Nexus/Beta","from":[],"impliedBy":["Nexus/Beta/Gamma"],"actual":"hosted"},
+        {"path":"Nexus/Beta/Gamma","from":["operator"],"actual":"hosted"}])
+    );
+    assert_eq!(get(root, address, "/config"), config);
+    let all = json!(["Nexus/Alpha", "Nexus/Beta", "Nexus/Beta/Gamma"]);
+    assert_eq!(
+        hosted(root, address),
+        json!({"chains":all,"configured":all})
+    );
+
+    // Refused, with nothing written.
+    write(root, "specs/Nexus%2FBroken.json", json!({"not":"a spec"}));
+    let (_, headers, before) = call(root, address, &format!("GET {operator}"), "", "");
+    let version = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("etag: "))
+        .unwrap();
+    for (headers, body, status) in [
+        ("", json!({"unknown":1}), 400),
+        ("", json!({"rpc":listen}), 400),
+        ("", json!({"hostedChains":["Nexus/Broken"]}), 400),
+        ("If-None-Match: *\r\n", json!({}), 412),
+        ("If-Match: \"other\"\r\n", json!({}), 412),
+    ] {
+        let (answered, _, said) = put(headers, body);
+        assert_eq!(answered, status, "{said}");
+    }
+    assert_eq!(get(root, address, operator), before);
+    assert_eq!(get(root, address, "/config"), config);
+    let (status, _, _) = call(
+        root,
+        address,
+        "POST /hosted-chains",
+        "",
+        r#"{"hostChain":[]}"#,
+    );
+    assert_eq!(status, 409, "the files say what is hosted");
+
+    // For the version read: once, since it is then another.
+    let same = format!("If-Match: {version}\r\n");
+    let edit = json!({"hostedChains":["Nexus/Beta"]});
+    let (status, _, config) = put(&same, edit.clone());
+    assert_eq!(status, 200, "{config}");
+    assert_eq!(config["status"]["pendingRestart"], json!([]));
+    assert_eq!(
+        hosted(root, address)["chains"],
+        json!(["Nexus/Alpha", "Nexus/Beta"])
+    );
+    assert_eq!(put(&same, edit).0, 412);
+
+    // Kept over a restart, and gone once removed.
+    drop(process);
+    let (_process, ready) = start(root);
+    let address = ready["rpc"].as_str().unwrap();
+    assert_eq!(
+        hosted(root, address)["chains"],
+        json!(["Nexus/Alpha", "Nexus/Beta"])
+    );
+    let delete = || call(root, address, &format!("DELETE {operator}"), "", "");
+    let (status, _, config) = delete();
+    assert_eq!(status, 200, "{config}");
+    assert_eq!(hosted(root, address)["chains"], json!(["Nexus/Alpha"]));
+    assert_eq!(delete().0, 404);
+}
+/// A service manager's reload is a hangup.
+#[cfg(unix)]
+#[test]
+fn files_edited_by_hand_are_read_at_a_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let [listen, rpc, _] = free_ports();
+    let settings = |chains: Value| json!({"listen":listen,"rpc":rpc,"peers":[],"webSocket":0,"hostedChains":chains});
+    write(root, "lattice.json", settings(json!([])));
+    let (process, ready) = start(root);
+    let address = ready["rpc"].as_str().unwrap();
+    let id = process.0.id().to_string();
+    let reload_until = |done: &dyn Fn(&Value) -> bool| {
+        assert!(
+            Command::new("kill")
+                .args(["-HUP", &id])
+                .status()
+                .unwrap()
+                .success()
+        );
+        for _ in 0..100 {
+            let config = get(root, address, "/config");
+            if done(&config) {
+                return config;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("{}", get(root, address, "/config"));
+    };
+    write(root, "lattice.json", settings(json!(["Nexus/Alpha"])));
+    reload_until(&|config| config["status"]["chains"][0]["actual"] == "hosted");
+    // One that does not check changes nothing, and is reported until fixed.
+    std::fs::write(root.join("lattice.json"), "broken").unwrap();
+    let config = reload_until(&|config| config["status"]["errors"] != json!([]));
+    assert_eq!(config["spec"]["hostedChains"], json!(["Nexus/Alpha"]));
+    assert_eq!(hosted(root, address)["chains"], json!(["Nexus/Alpha"]));
+    write(root, "lattice.json", settings(json!([])));
+    reload_until(&|config| config["status"]["errors"] == json!([]));
+    assert_eq!(hosted(root, address)["chains"], json!([]));
 }

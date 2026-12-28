@@ -146,7 +146,15 @@ pub struct MergedConfig {
 }
 impl MergedConfig {
     pub fn load(root: &Path) -> Result<Self> {
-        let (layers, ignored) = Self::layers(root)?;
+        Self::read(root, None)
+    }
+    /// What the files would make with `layer` in the place of the fragment
+    /// `name`, or without that fragment.
+    pub fn with(root: &Path, name: &str, layer: Option<Layer>) -> Result<Self> {
+        Self::read(root, Some((name, layer)))
+    }
+    fn read(root: &Path, change: Option<(&str, Option<Layer>)>) -> Result<Self> {
+        let (layers, ignored) = Self::layers(root, change)?;
         let mut merged = Self::merge(&layers)?;
         merged.inert.extend(ignored.iter().map(|file| {
             format!("{FRAGMENTS_DIRECTORY}/{file} is not read: a fragment is <name>.json, the name lowercase letters, digits, ., _ and -")
@@ -154,7 +162,10 @@ impl MergedConfig {
         Ok(merged)
     }
     /// The layers under `root`, and the files of `config.d` that are not one.
-    fn layers(root: &Path) -> Result<(Vec<Layer>, Vec<String>)> {
+    fn layers(
+        root: &Path,
+        change: Option<(&str, Option<Layer>)>,
+    ) -> Result<(Vec<Layer>, Vec<String>)> {
         let mut layers = vec![];
         let base = root.join(FILE_NAME);
         if base.try_exists()? {
@@ -168,18 +179,26 @@ impl MergedConfig {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => vec![],
             Err(error) => return Err(error).context(directory.display().to_string()),
         };
-        files.sort_by_key(|file| file.strip_suffix(".json").unwrap_or(file).to_owned());
+        files.sort();
+        let (changed, layer) = change.unzip();
+        layers.extend(layer.flatten());
         let mut ignored = vec![];
         for file in files {
             match file
                 .strip_suffix(".json")
                 .filter(|n| valid_fragment_name(n))
             {
+                Some(name) if changed == Some(name) => {}
                 Some(name) => layers.push(Layer::read(name, &directory.join(&file))?),
                 None if file.starts_with('.') => {}
                 None => ignored.push(file),
             }
         }
+        // `lattice.json` first, then by name.
+        layers.sort_by(|a, b| {
+            let key = |layer: &Layer| (layer.name != BASE_NAME, layer.name.clone());
+            key(a).cmp(&key(b))
+        });
         ensure!(
             !layers.is_empty(),
             "no {FILE_NAME} and no {FRAGMENTS_DIRECTORY} in {}",

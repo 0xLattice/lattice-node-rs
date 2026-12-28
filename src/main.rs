@@ -3,7 +3,7 @@ use anyhow::{Context, bail};
 mod identity;
 use ivy_core::PeerEndpoint;
 use lattice_cashew::SerializedVolume;
-use lattice_node::config::{Layout, MergedConfig, NEXUS, peer_endpoint};
+use lattice_node::config::{Layout, MergedConfig, NEXUS, Topology, peer_endpoint};
 use lattice_node::runtime::{
     api::{self, Cookie, RpcBackend, RpcFuture},
     host::{
@@ -11,6 +11,7 @@ use lattice_node::runtime::{
         start_with_hosted_overlay_configuration,
     },
     nexus,
+    operator_config::OperatorConfig,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -106,15 +107,9 @@ struct Seed {
 /// Tells a process manager not to start it again as it is: sysexits' EX_CONFIG.
 const EXIT_CONFIGURATION: i32 = 78;
 impl Config {
-    /// What `lattice.json` and `config.d` under `root` say, and the root.
-    fn of_root(root: &Path) -> anyhow::Result<(Self, PathBuf)> {
-        let root = std::fs::canonicalize(root)?;
-        let merged = MergedConfig::load(&root)?;
-        for note in &merged.inert {
-            eprintln!("lattice-node: configuration: {note}");
-        }
-        let layout = Layout::new(&root);
-        let settings = merged.topology;
+    /// What a host's settings stand for.
+    fn of_host(layout: &Layout, settings: &Topology) -> anyhow::Result<Self> {
+        let settings = settings.clone();
         let mut config: Self = serde_json::from_value(serde_json::json!({
             "directory": layout.storage(), "identityKey": layout.identity(),
         }))?;
@@ -173,8 +168,80 @@ impl Config {
                 list.iter().map(seed).collect::<anyhow::Result<_>>()
             })
             .transpose()?;
-        Ok((config, root))
+        Ok(config)
     }
+    /// The public chain's own seeds, when nothing says otherwise.
+    fn default_peers(&self) -> bool {
+        self.genesis_cid
+            .as_deref()
+            .is_none_or(|cid| cid == nexus::GENESIS_CID)
+            && self.seeds.is_none()
+            && self.seed_peers.is_none()
+            && self.fixed_seed_peers.is_none()
+    }
+    /// What the node hosts, listens on and declines, once every check of a
+    /// start passes. `base` is what the settings' paths are relative to.
+    fn plan(&self, base: &Path) -> anyhow::Result<Plan> {
+        if !self.rpc.ip().is_loopback() {
+            bail!("operator RPC must bind a loopback address");
+        }
+        if self.default_peers()
+            && std::env::var("LATTICE_FORBID_DEFAULT_PEERS").is_ok_and(|v| v == "1")
+        {
+            bail!("LATTICE_FORBID_DEFAULT_PEERS is set: name peers, or none with an empty list");
+        }
+        if self.public_submit && self.public_read.is_none() {
+            bail!("publicSubmit requires publicRead");
+        }
+        self.public_read_rates
+            .validate()
+            .map_err(anyhow::Error::msg)?;
+        let assignment_path = |entry: String| match entry.split_once('=') {
+            Some((chain, file)) => {
+                format!("{}={}", chain, resolve(base, Path::new(file)).display())
+            }
+            None => entry,
+        };
+        let hosting = serde_json::json!({
+            "hostChain": self.host_chain.iter().cloned().map(assignment_path).collect::<Vec<_>>(),
+            "premineTo": self.premine_to,
+            "genesisTransactions": self.genesis_transactions.iter().cloned().map(assignment_path).collect::<Vec<_>>(),
+            "chainPeer": self.chain_peer,
+            "policyModule": self.policy_module.iter().map(|p|resolve(base,p)).collect::<Vec<_>>()
+        });
+        let mut overlay = overlay_config(
+            self.web_socket_port,
+            &[Some(self.listen), Some(self.rpc), self.public_read]
+                .into_iter()
+                .flatten()
+                .map(|address| address.port())
+                .collect::<Vec<_>>(),
+            self.external_address,
+        )?;
+        let finality = FinalityWindows::new(self.finality_window, self.finality_windows.clone())?;
+        if let Some(value) = self.serving_max_concurrent {
+            overlay.resources.serving_max_concurrent = value;
+        }
+        if let Some(value) = self.serving_max_in_flight_volume_bytes {
+            overlay.resources.serving_max_in_flight_volume_bytes = value;
+        }
+        if let Some(value) = self.max_acquisition_bytes {
+            overlay.resources.max_acquisition_bytes = value;
+        }
+        overlay.resources.validate()?;
+        lattice_node::runtime::host::check_hosting(&hosting)?;
+        Ok(Plan {
+            hosting,
+            overlay,
+            finality,
+        })
+    }
+}
+/// See `Config::plan`.
+struct Plan {
+    hosting: Value,
+    overlay: lattice_node::runtime::network::OverlayConfig,
+    finality: FinalityWindows,
 }
 fn overlay_config(
     port: Option<u16>,
@@ -240,8 +307,16 @@ fn read_bounded(path: &Path, limit: usize) -> anyhow::Result<Vec<u8>> {
     }
     Ok(bytes)
 }
-struct Backend(HostHandle, f64, Arc<tokio::sync::Notify>);
+struct Backend(
+    HostHandle,
+    f64,
+    Arc<tokio::sync::Notify>,
+    Option<Arc<OperatorConfig>>,
+);
 impl RpcBackend for Backend {
+    fn config(&self) -> Option<Arc<OperatorConfig>> {
+        self.3.clone()
+    }
     fn metrics(&self) -> Option<String> {
         Some(self.0.metrics(self.1))
     }
@@ -315,19 +390,22 @@ async fn main() -> anyhow::Result<()> {
         [one] => one.strip_prefix("--root="),
         _ => None,
     };
-    // A service manager's reload, which would end the process, from the start.
+    // Asked for by a service manager. One that comes before the node can
+    // reload is kept until it can; uncaught, it would end the process.
+    let reload = Arc::new(tokio::sync::Notify::new());
     #[cfg(unix)]
     if root.is_some() {
         use tokio::signal::unix::{SignalKind, signal};
-        let mut reload = signal(SignalKind::hangup())?;
+        let mut hangups = signal(SignalKind::hangup())?;
+        let reload = reload.clone();
         tokio::spawn(async move {
-            while reload.recv().await.is_some() {
-                eprintln!("lattice-node: changed settings are read at the next start");
+            while hangups.recv().await.is_some() {
+                reload.notify_one();
             }
         });
     }
     let mut configured = false;
-    match (run(&args, root, &mut configured).await, root) {
+    match (run(&args, root, &mut configured, reload).await, root) {
         (Err(error), Some(root)) if !configured => {
             eprintln!("lattice-node: {root}: {error:#}");
             std::process::exit(EXIT_CONFIGURATION);
@@ -336,7 +414,12 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 /// `configured` once the settings are known to be ones it can start from.
-async fn run(args: &[String], root: Option<&str>, configured: &mut bool) -> anyhow::Result<()> {
+async fn run(
+    args: &[String],
+    root: Option<&str>,
+    configured: &mut bool,
+    reload: Arc<tokio::sync::Notify>,
+) -> anyhow::Result<()> {
     let process_start_time = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs_f64();
@@ -346,8 +429,19 @@ async fn run(args: &[String], root: Option<&str>, configured: &mut bool) -> anyh
         );
         return Ok(());
     }
+    let mut owned = None;
     let (config, base) = match (root, args) {
-        (Some(root), _) => Config::of_root(Path::new(root))?,
+        (Some(root), _) => {
+            let layout = Layout::new(std::fs::canonicalize(root)?);
+            let merged = MergedConfig::load(&layout.root)?;
+            for note in &merged.inert {
+                eprintln!("lattice-node: configuration: {note}");
+            }
+            let config = Config::of_host(&layout, &merged.topology)?;
+            let base = layout.root.clone();
+            owned = Some((layout, merged));
+            (config, base)
+        }
         (None, [flag, path]) if flag == "--config" => {
             let path = std::fs::canonicalize(path).context("config file not found")?;
             let config = serde_json::from_slice::<Config>(&read_bounded(&path, 1 << 20)?)
@@ -358,21 +452,13 @@ async fn run(args: &[String], root: Option<&str>, configured: &mut bool) -> anyh
         _ => bail!("usage: lattice-node --root PATH | --config PATH"),
     };
     let base = base.as_path();
-    if !config.rpc.ip().is_loopback() {
-        bail!("operator RPC must bind a loopback address");
-    }
+    let plan = config.plan(base)?;
+    let default_peers = config.default_peers();
     let genesis_cid = config
         .genesis_cid
         .unwrap_or_else(|| nexus::GENESIS_CID.into());
     lattice_cashew::canonical_cid(&genesis_cid).context("invalid genesis CID")?;
     let public = genesis_cid == nexus::GENESIS_CID;
-    let default_peers = public
-        && config.seeds.is_none()
-        && config.seed_peers.is_none()
-        && config.fixed_seed_peers.is_none();
-    if default_peers && std::env::var("LATTICE_FORBID_DEFAULT_PEERS").is_ok_and(|v| v == "1") {
-        bail!("LATTICE_FORBID_DEFAULT_PEERS is set: name peers, or none with an empty list");
-    }
     let directory = resolve(base, &config.directory);
     let key = identity::load_or_create(&resolve(base, &config.identity_key))?;
     let mut volumes: Vec<SerializedVolume> = Vec::new();
@@ -423,39 +509,7 @@ async fn run(args: &[String], root: Option<&str>, configured: &mut bool) -> anyh
     } else {
         (seed_peers, fixed_seed_peers)
     };
-    let assignment_path = |entry: String| match entry.split_once('=') {
-        Some((chain, file)) => format!("{}={}", chain, resolve(base, Path::new(file)).display()),
-        None => entry,
-    };
-    let hosting = serde_json::json!({
-        "hostChain": config.host_chain.into_iter().map(assignment_path).collect::<Vec<_>>(),
-        "premineTo": config.premine_to,
-        "genesisTransactions": config.genesis_transactions.into_iter().map(assignment_path).collect::<Vec<_>>(),
-        "chainPeer": config.chain_peer,
-        "policyModule": config.policy_module.iter().map(|p|resolve(base,p)).collect::<Vec<_>>()
-    });
-    let mut overlay = overlay_config(
-        config.web_socket_port,
-        &[Some(config.listen), Some(config.rpc), config.public_read]
-            .into_iter()
-            .flatten()
-            .map(|address| address.port())
-            .collect::<Vec<_>>(),
-        config.external_address,
-    )?;
-    let finality = FinalityWindows::new(config.finality_window, config.finality_windows)?;
-    if let Some(value) = config.serving_max_concurrent {
-        overlay.resources.serving_max_concurrent = value;
-    }
-    if let Some(value) = config.serving_max_in_flight_volume_bytes {
-        overlay.resources.serving_max_in_flight_volume_bytes = value;
-    }
-    if let Some(value) = config.max_acquisition_bytes {
-        overlay.resources.max_acquisition_bytes = value;
-    }
-    overlay.resources.validate()?;
-    let serving_in_flight_bytes = overlay.resources.serving_max_in_flight_volume_bytes;
-    lattice_node::runtime::host::check_hosting(&hosting)?;
+    let serving_in_flight_bytes = plan.overlay.resources.serving_max_in_flight_volume_bytes;
     *configured = true;
     let mut host = start_with_hosted_overlay_configuration(
         HostConfig {
@@ -483,19 +537,36 @@ async fn run(args: &[String], root: Option<&str>, configured: &mut bool) -> anyh
             public_read_url: config.public_read_url,
             public_submit: config.public_submit,
         },
-        hosting,
-        finality,
-        overlay,
+        // A host's chains start once it runs: one that cannot is reported,
+        // and does not stop the others.
+        match owned {
+            Some(_) => serde_json::json!({"hostChain": []}),
+            None => plan.hosting,
+        },
+        plan.finality,
+        plan.overlay,
     )
     .await?;
-    let setup = async {
-        if config.public_submit && config.public_read.is_none() {
-            bail!("publicSubmit requires publicRead");
+    let owned = match owned {
+        Some((layout, merged)) => {
+            let at = layout.clone();
+            let plan = move |settings: &Topology| {
+                Ok(Config::of_host(&at, settings)?.plan(&at.root)?.hosting)
+            };
+            let config = OperatorConfig::new(layout, merged, Box::new(plan), host.handle.clone());
+            config.start().await;
+            let reloaded = config.clone();
+            tokio::spawn(async move {
+                loop {
+                    reload.notified().await;
+                    reloaded.reload().await;
+                }
+            });
+            Some(config)
         }
-        config
-            .public_read_rates
-            .validate()
-            .map_err(anyhow::Error::msg)?;
+        None => None,
+    };
+    let setup = async {
         let public_listener = match config.public_read {
             Some(address) => Some(tokio::net::TcpListener::bind(address).await?),
             None => None,
@@ -524,6 +595,7 @@ async fn run(args: &[String], root: Option<&str>, configured: &mut bool) -> anyh
             host.handle.clone(),
             process_start_time,
             stop_asked.clone(),
+            owned,
         )),
         cookie.clone(),
     );
@@ -544,6 +616,7 @@ async fn run(args: &[String], root: Option<&str>, configured: &mut bool) -> anyh
             host.handle.clone(),
             process_start_time,
             stop_asked.clone(),
+            None,
         )),
         config.public_read_rates,
         config.public_submit,

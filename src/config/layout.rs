@@ -27,6 +27,11 @@ impl Layout {
     pub fn identity(&self) -> PathBuf {
         self.root.join("identity").join(format!("{NEXUS}.key"))
     }
+    pub fn fragment(&self, name: &str) -> PathBuf {
+        self.root
+            .join(super::FRAGMENTS_DIRECTORY)
+            .join(format!("{name}.json"))
+    }
     fn spec_file(&self, chain: &str, suffix: &str) -> PathBuf {
         let name: String = chain
             .bytes()

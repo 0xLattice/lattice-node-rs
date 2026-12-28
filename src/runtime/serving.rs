@@ -1,6 +1,5 @@
 //! ServingLedger.swift persistence boundary: operator credit is synced before
 //! it changes the shared Tally, while ordinary serving deltas save periodically.
-mod replace;
 use lattice_tally::{PeerId, Tally};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -108,7 +107,7 @@ impl ServingLedger {
                 file.write_all(&data)?;
                 file.sync_all()?;
                 drop(file);
-                replace::replace(&temp, &self.path)
+                crate::config::replace(&temp, &self.path)
             })();
             if result.is_err() {
                 let _ = std::fs::remove_file(temp);

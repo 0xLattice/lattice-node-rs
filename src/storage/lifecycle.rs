@@ -1,6 +1,7 @@
 use super::*;
 use fs2::FileExt;
 use std::fs::{File, OpenOptions};
+pub const LOCK_FILE: &str = ".lattice-node.lock";
 /// The guard owns the operating-system directory lock for its entire lifetime.
 /// It must outlive the stores and every asynchronous storage operation.
 pub struct StorageDirectoryLock {
@@ -16,7 +17,7 @@ impl StorageDirectoryLock {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
-        let path = directory.as_ref().join(".lattice-node.lock");
+        let path = directory.as_ref().join(LOCK_FILE);
         let file = options.open(&path)?;
         Self::lock_candidate(file, &path)
     }

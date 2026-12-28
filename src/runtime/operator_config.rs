@@ -154,6 +154,15 @@ impl OperatorConfig {
             .await
             .map_err(|error| Refusal::Failed(error.to_string()))?
     }
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+    /// Whether the files as they are now would start the node: one that
+    /// cannot start is out of this API's reach.
+    pub fn check_restart(&self) -> anyhow::Result<()> {
+        let merged = MergedConfig::load(&self.layout.root)?;
+        (self.plan)(&merged.topology).map(drop)
+    }
     /// Reads every file again. What does not check is not used, and is
     /// reported until something does.
     pub async fn reload(&self) {

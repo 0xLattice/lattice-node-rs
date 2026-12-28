@@ -27,6 +27,10 @@ impl Layout {
     pub fn identity(&self) -> PathBuf {
         self.root.join("identity").join(format!("{NEXUS}.key"))
     }
+    /// Outside the storage it asks to wipe.
+    pub fn wipe_request(&self) -> PathBuf {
+        self.root.join("run").join("wipe-requested")
+    }
     pub fn fragment(&self, name: &str) -> PathBuf {
         self.root
             .join(super::FRAGMENTS_DIRECTORY)

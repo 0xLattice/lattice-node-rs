@@ -382,3 +382,65 @@ fn a_chains_seed_makes_the_node_remember_peers() {
     let remembered = remembered.expect("the peer is remembered");
     assert_eq!(remembered["chains"]["Nexus/Broken"][0]["host"], "192.0.2.1");
 }
+fn ends(process: &mut Process) -> i32 {
+    for _ in 0..200 {
+        if let Some(status) = process.0.try_wait().unwrap() {
+            return status.code().unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("the node runs on");
+}
+#[test]
+fn a_restart_or_a_wipe_ends_the_node_for_its_manager_to_start_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let [listen, rpc, _] = free_ports();
+    let settings = json!({"listen":listen,"rpc":rpc,"peers":[],"webSocket":0});
+    write(root, "lattice.json", settings.clone());
+    let (mut process, ready) = start(root);
+    let address = ready["rpc"].as_str().unwrap();
+    let post = |route: &str| {
+        let (status, _, answer) = call(root, address, &format!("POST {route}"), "", "");
+        (status, answer)
+    };
+    let disk = get(root, address, "/disk");
+    let stores = disk["stores"].as_array().unwrap();
+    assert!(
+        stores
+            .iter()
+            .any(|s| s["name"] == "state.db" && s["bytes"].as_u64() > Some(0)),
+        "{disk}"
+    );
+    let total: u64 = stores.iter().map(|s| s["bytes"].as_u64().unwrap()).sum();
+    assert_eq!(disk["totalBytes"], total);
+
+    // Not into settings it would not come back from.
+    std::fs::write(root.join("lattice.json"), "broken").unwrap();
+    assert_eq!(post("/restart").0, 409);
+    assert_eq!(post("/wipe").0, 409);
+    write(root, "lattice.json", settings);
+    assert_eq!(post("/restart"), (202, json!({"restarting":true})));
+    assert_eq!(post("/wipe").0, 409, "one is under way");
+    assert_eq!(ends(&mut process), 75);
+    let kept = root.join("chains/Nexus/kept");
+    std::fs::write(&kept, "").unwrap();
+    let (mut process, again) = start(root);
+    assert!(kept.exists(), "a restart, or a wipe refused, wipes nothing");
+
+    assert_eq!(
+        post("/wipe"),
+        (202, json!({"restarting":true,"wiping":true}))
+    );
+    assert_eq!(ends(&mut process), 75);
+    assert!(kept.exists(), "not before the next start");
+    let (mut process, wiped) = start(root);
+    assert!(!kept.exists());
+    assert_eq!(wiped["publicKey"], again["publicKey"], "the identity stays");
+    // Once.
+    std::fs::write(&kept, "").unwrap();
+    assert_eq!(post("/stop").0, 202);
+    assert_eq!(ends(&mut process), 0);
+    let _process = start(root);
+    assert!(kept.exists());
+}

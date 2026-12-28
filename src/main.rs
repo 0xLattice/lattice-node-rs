@@ -10,6 +10,7 @@ use lattice_node::runtime::{
         DiscoveryConfig, FinalityWindows, HostConfig, HostHandle,
         start_with_hosted_overlay_configuration,
     },
+    lifecycle::{EXIT_RESTART, Ending, Lifecycle, perform_requested_wipe},
     nexus,
     operator_config::OperatorConfig,
 };
@@ -20,6 +21,7 @@ use std::{
     io::Read,
     net::SocketAddr,
     path::{Path, PathBuf},
+    process::ExitCode,
     sync::Arc,
 };
 #[derive(Deserialize)]
@@ -105,7 +107,7 @@ struct Seed {
     port: u16,
 }
 /// Tells a process manager not to start it again as it is: sysexits' EX_CONFIG.
-const EXIT_CONFIGURATION: i32 = 78;
+const EXIT_CONFIGURATION: u8 = 78;
 impl Config {
     /// What a host's settings stand for.
     fn of_host(layout: &Layout, settings: &Topology) -> anyhow::Result<Self> {
@@ -310,8 +312,9 @@ fn read_bounded(path: &Path, limit: usize) -> anyhow::Result<Vec<u8>> {
 struct Backend(
     HostHandle,
     f64,
-    Arc<tokio::sync::Notify>,
+    Arc<Lifecycle>,
     Option<Arc<OperatorConfig>>,
+    PathBuf,
 );
 impl RpcBackend for Backend {
     fn config(&self) -> Option<Arc<OperatorConfig>> {
@@ -323,14 +326,11 @@ impl RpcBackend for Backend {
     fn mining_events(&self) -> Option<futures_util::stream::BoxStream<'static, String>> {
         Some(self.0.mining_events())
     }
-    fn stop(&self) -> bool {
-        let asked = self.2.clone();
-        // Answered first: the stop begins once this reply is on its way.
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            asked.notify_one();
-        });
-        true
+    fn lifecycle(&self) -> Option<Arc<Lifecycle>> {
+        Some(self.2.clone())
+    }
+    fn storage(&self) -> Option<PathBuf> {
+        Some(self.4.clone())
     }
     fn health(&self, route: String) -> RpcFuture {
         let value = self.0.health(&route);
@@ -383,7 +383,7 @@ async fn stop_signal() -> anyhow::Result<()> {
     Ok(())
 }
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> anyhow::Result<ExitCode> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let root = match args.as_slice() {
         [flag, root] if flag == "--root" => Some(root.as_str()),
@@ -408,7 +408,7 @@ async fn main() -> anyhow::Result<()> {
     match (run(&args, root, &mut configured, reload).await, root) {
         (Err(error), Some(root)) if !configured => {
             eprintln!("lattice-node: {root}: {error:#}");
-            std::process::exit(EXIT_CONFIGURATION);
+            Ok(ExitCode::from(EXIT_CONFIGURATION))
         }
         (ended, _) => ended,
     }
@@ -419,7 +419,7 @@ async fn run(
     root: Option<&str>,
     configured: &mut bool,
     reload: Arc<tokio::sync::Notify>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<ExitCode> {
     let process_start_time = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs_f64();
@@ -427,7 +427,7 @@ async fn run(
         println!(
             "Usage: lattice-node --root PATH | --config PATH\n\n--root takes every setting from lattice.json and config.d under PATH.\n--config takes them from one file. See docs/CONFIGURATION.md."
         );
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
     let mut owned = None;
     let (config, base) = match (root, args) {
@@ -510,6 +510,9 @@ async fn run(
     };
     let serving_in_flight_bytes = plan.overlay.resources.serving_max_in_flight_volume_bytes;
     *configured = true;
+    if let Some((layout, _)) = &owned {
+        perform_requested_wipe(layout)?;
+    }
     let key = identity::load_or_create(&resolve(base, &config.identity_key))?;
     let mut host = start_with_hosted_overlay_configuration(
         HostConfig {
@@ -589,13 +592,14 @@ async fn run(
             return Err(error);
         }
     };
-    let stop_asked = Arc::new(tokio::sync::Notify::new());
+    let lifecycle = Arc::new(Lifecycle::default());
     let app = api::router(
         Arc::new(Backend(
             host.handle.clone(),
             process_start_time,
-            stop_asked.clone(),
+            lifecycle.clone(),
             owned,
+            directory.clone(),
         )),
         cookie.clone(),
     );
@@ -615,8 +619,9 @@ async fn run(
         Arc::new(Backend(
             host.handle.clone(),
             process_start_time,
-            stop_asked.clone(),
+            lifecycle.clone(),
             None,
+            directory.clone(),
         )),
         config.public_read_rates,
         config.public_submit,
@@ -646,7 +651,7 @@ async fn run(
         Http(Result<std::io::Result<()>, tokio::task::JoinError>),
         PublicHttp(Result<std::io::Result<()>, tokio::task::JoinError>),
     }
-    let end = tokio::select! {r=stop_signal()=>End::Signal(r),_=stop_asked.notified()=>End::Signal(Ok(())),r=&mut host.task=>End::Host(r),r=&mut server=>End::Http(r),r=&mut public_server=>End::PublicHttp(r)};
+    let end = tokio::select! {r=stop_signal()=>End::Signal(r),_=lifecycle.begun()=>End::Signal(Ok(())),r=&mut host.task=>End::Host(r),r=&mut server=>End::Http(r),r=&mut public_server=>End::PublicHttp(r)};
     let _ = stop.send(());
     let _ = public_stop.send(());
     let _ = host.handle.shutdown().await;
@@ -661,16 +666,14 @@ async fn run(
     }
     drop(cookie);
     match end {
-        End::Signal(r) => r,
-        End::Host(r) => {
-            r??;
-            Ok(())
-        }
-        End::Http(r) | End::PublicHttp(r) => {
-            r??;
-            Ok(())
-        }
+        End::Signal(r) => r?,
+        End::Host(r) => r??,
+        End::Http(r) | End::PublicHttp(r) => r??,
     }
+    Ok(match lifecycle.asked() {
+        Some(Ending::Restart) => ExitCode::from(EXIT_RESTART),
+        _ => ExitCode::SUCCESS,
+    })
 }
 
 #[cfg(test)]

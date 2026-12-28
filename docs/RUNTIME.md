@@ -76,6 +76,12 @@ cookie intact. SIGINT and SIGTERM stop the HTTP listener and host.
   Configuration files are limited to 4 MiB each and arrays to 256 entries.
   Desired hosting is reapplied at startup, not implicitly persisted by the node.
 - `POST /stop`: stops the node as a signal would; answers 202 first.
+- `POST /restart`: stops the node the same way with exit status 75, on which
+  its process manager starts it again. 409 when its settings as they are on
+  disk would not start it, or when a stop or restart is under way.
+- `POST /wipe` (`--root` only): a restart that deletes the chains' data before
+  the storage is opened. The identity, the settings and `specs/` stay.
+- `GET /disk`: bytes on disk of each part of the storage, and the free space.
 - `GET /mining/events`: server-sent events, one when newer work is worth fetching.
 - `POST /mining/templates`: `{ "recipients": [] }` or the supported root
   recipient/minimum-work plan. The search target is separate from the block's

@@ -1,5 +1,6 @@
 //! Cookie-authenticated loopback RPC. All non-health routes require the cookie;
 //! browser origins are rejected unless explicitly listed by the operator.
+use super::lifecycle::{self, Ending, Lifecycle};
 use super::operator_config::{OperatorConfig, Precondition, Refusal};
 use axum::{
     Router,
@@ -49,9 +50,13 @@ pub trait RpcBackend: Send + Sync + 'static {
     fn config(&self) -> Option<Arc<OperatorConfig>> {
         None
     }
-    /// Asks the node to stop, as a signal would. False where it cannot.
-    fn stop(&self) -> bool {
-        false
+    /// What ends the node; None where it cannot be asked to.
+    fn lifecycle(&self) -> Option<Arc<Lifecycle>> {
+        None
+    }
+    /// Where the node keeps its storage.
+    fn storage(&self) -> Option<PathBuf> {
+        None
     }
     fn remote_volume(&self, _cid: String) -> VolumeFuture {
         Box::pin(async { Ok(None) })
@@ -233,14 +238,26 @@ async fn authorized(state: &ApiState, request: Request) -> Response {
     if path == "/whoami" && method == Method::GET {
         return axum::Json(json!({"name":"cookie","role":"admin"})).into_response();
     }
-    if path == "/stop" {
+    if ["/stop", "/restart", "/wipe"].contains(&path.as_str()) {
         if method != Method::POST {
             return error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
         }
-        if !state.backend.stop() {
-            return error(StatusCode::NOT_FOUND, "unknown route");
+        return end(&state.backend, &path);
+    }
+    if path == "/disk"
+        && let Some(storage) = state.backend.storage()
+    {
+        if method != Method::GET && method != Method::HEAD {
+            return error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
         }
-        return (StatusCode::ACCEPTED, axum::Json(json!({"stopping":true}))).into_response();
+        let usage = tokio::task::spawn_blocking(move || lifecycle::disk_usage(&storage));
+        return match usage.await {
+            Ok(Ok(usage)) => bounded_json(StatusCode::OK, &usage, 4 << 20),
+            _ => error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the storage cannot be read",
+            ),
+        };
     }
     let config = state.backend.config();
     if path == "/config" || path.starts_with("/config/") {
@@ -264,6 +281,43 @@ async fn authorized(state: &ApiState, request: Request) -> Response {
         );
     }
     serve(&state.backend, &state.slots, request).await
+}
+/// Answers a stop, a restart or a wipe, which begins once this is answered.
+fn end(backend: &Arc<dyn RpcBackend>, path: &str) -> Response {
+    let Some(lifecycle) = backend.lifecycle() else {
+        return error(StatusCode::NOT_FOUND, "unknown route");
+    };
+    let accepted = |value: Value| (StatusCode::ACCEPTED, axum::Json(value)).into_response();
+    if path == "/stop" {
+        let _ = lifecycle.ask(Ending::Stop, || Ok(()));
+        return accepted(json!({"stopping":true}));
+    }
+    let config = backend.config();
+    let wiping = path == "/wipe";
+    if wiping && config.is_none() {
+        return error(
+            StatusCode::CONFLICT,
+            "a wipe needs a node started with --root, which keeps its identity outside its storage",
+        );
+    }
+    if let Some(Err(why)) = config.as_ref().map(|config| config.check_restart()) {
+        let why = format!("the configuration would not start the node: {why:#}");
+        return error(StatusCode::CONFLICT, &why);
+    }
+    // Recorded with the restart that does it, or not at all.
+    let asked = lifecycle.ask(Ending::Restart, || match &config {
+        Some(config) if wiping => lifecycle::request_wipe(config.layout()),
+        _ => Ok(()),
+    });
+    match asked {
+        Ok(true) if wiping => accepted(json!({"restarting":true,"wiping":true})),
+        Ok(true) => accepted(json!({"restarting":true})),
+        Ok(false) => error(
+            StatusCode::CONFLICT,
+            "a stop or restart is already under way",
+        ),
+        Err(why) => error(StatusCode::INTERNAL_SERVER_ERROR, &why.to_string()),
+    }
 }
 async fn configuration(config: &Arc<OperatorConfig>, path: &str, request: Request) -> Response {
     let answer = |result: Result<Value, Refusal>| match result {

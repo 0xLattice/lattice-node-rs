@@ -11,6 +11,7 @@ pub mod transaction;
 
 pub mod serving;
 
+pub mod lifecycle;
 pub mod merged_template;
 
 pub mod hosted_config;

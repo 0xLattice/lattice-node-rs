@@ -48,7 +48,9 @@ pub enum StoreError {
     Io(#[from] std::io::Error),
     #[error("invalid node configuration: {0}")]
     InvalidConfiguration(String),
-    #[error("incompatible node store: {0}")]
+    #[error(
+        "this storage is another node version's, or another network's, and is left as it is: {0}"
+    )]
     WipeRequired(String),
     #[error("conflicting immutable import fact")]
     ConflictingImportFact,

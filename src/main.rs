@@ -3,6 +3,7 @@ use anyhow::{Context, bail};
 mod identity;
 use ivy_core::PeerEndpoint;
 use lattice_cashew::SerializedVolume;
+use lattice_node::config::{Layout, MergedConfig, NEXUS, peer_endpoint};
 use lattice_node::runtime::{
     api::{self, Cookie, RpcBackend, RpcFuture},
     host::{
@@ -101,6 +102,79 @@ struct Seed {
     public_key: String,
     host: String,
     port: u16,
+}
+/// Tells a process manager not to start it again as it is: sysexits' EX_CONFIG.
+const EXIT_CONFIGURATION: i32 = 78;
+impl Config {
+    /// What `lattice.json` and `config.d` under `root` say, and the root.
+    fn of_root(root: &Path) -> anyhow::Result<(Self, PathBuf)> {
+        let root = std::fs::canonicalize(root)?;
+        let merged = MergedConfig::load(&root)?;
+        for note in &merged.inert {
+            eprintln!("lattice-node: configuration: {note}");
+        }
+        let layout = Layout::new(&root);
+        let settings = merged.topology;
+        let mut config: Self = serde_json::from_value(serde_json::json!({
+            "directory": layout.storage(), "identityKey": layout.identity(),
+        }))?;
+        let hosting = layout.hosting(&settings)?;
+        config.host_chain = hosting.host_chain;
+        config.premine_to = hosting.premine_to;
+        config.genesis_transactions = hosting.genesis_transactions;
+        config.chain_peer = hosting.chain_peer;
+        config.policy_module = hosting.policy_module;
+        config.listen.set_port(settings.listen);
+        config.rpc.set_port(settings.rpc);
+        config.web_socket_port = settings.web_socket;
+        config.external_address = settings.external_address.map(|a| a.parse()).transpose()?;
+        config.public_read = settings
+            .public_read
+            .map(|port| SocketAddr::from(([0, 0, 0, 0], port)));
+        config.public_read_url = settings.public_read_url;
+        config.public_submit = settings.public_submit.unwrap_or(config.public_submit);
+        config.public_read_fetches = settings
+            .public_read_fetches
+            .unwrap_or(config.public_read_fetches);
+        let rates = &mut config.public_read_rates;
+        rates.listener = settings.public_read_max_rate.unwrap_or(rates.listener);
+        rates.submit = settings.public_submit_rate.unwrap_or(rates.submit);
+        config.allowed_origins = settings.rpc_allowed_origins.into_iter().flatten().collect();
+        config.min_relay_fee = settings.min_relay_fee.unwrap_or(config.min_relay_fee);
+        config.serving_max_concurrent = settings.serving_max_concurrent;
+        config.serving_max_in_flight_volume_bytes = settings.serving_max_in_flight_volume_bytes;
+        config.max_acquisition_bytes = settings
+            .max_acquisition_bytes
+            .map(usize::try_from)
+            .transpose()?;
+        if let Some(state) = settings.state {
+            config.state = serde_json::from_value(state.into())?;
+        }
+        if let Some(bodies) = settings.block_bodies {
+            config.block_bodies = serde_json::from_value(bodies.into())?;
+        }
+        config.finality_window = settings.finality_window;
+        config.finality_windows = settings.finality_windows.unwrap_or_default();
+        config.announce_lifetime = settings
+            .announce_lifetime
+            .unwrap_or(config.announce_lifetime);
+        config.seeds = settings
+            .peers
+            .and_then(|mut peers| peers.0.remove(NEXUS))
+            .map(|list| {
+                let seed = |peer: &String| {
+                    let peer = peer_endpoint(peer).context("invalid peer")?;
+                    Ok(Seed {
+                        public_key: peer.public_key,
+                        host: peer.host,
+                        port: peer.port,
+                    })
+                };
+                list.iter().map(seed).collect::<anyhow::Result<_>>()
+            })
+            .transpose()?;
+        Ok((config, root))
+    }
 }
 fn overlay_config(
     port: Option<u16>,
@@ -241,17 +315,28 @@ async fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args == ["--help"] || args == ["-h"] {
         println!(
-            "Usage: lattice-node --config PATH\n\nRoot platform node with cookie-authenticated loopback RPC. See docs/RUNTIME.md."
+            "Usage: lattice-node --root PATH | --config PATH\n\n--root takes every setting from lattice.json and config.d under PATH.\n--config takes them from one file. See docs/CONFIGURATION.md."
         );
         return Ok(());
     }
-    if args.len() != 2 || args[0] != "--config" {
-        bail!("usage: lattice-node --config PATH");
-    }
-    let path = std::fs::canonicalize(&args[1]).context("config file not found")?;
-    let base = path.parent().context("config has no parent")?;
-    let config: Config =
-        serde_json::from_slice(&read_bounded(&path, 1 << 20)?).context("invalid node config")?;
+    let (config, base) = match args.as_slice() {
+        [flag, path] if flag == "--config" => {
+            let path = std::fs::canonicalize(path).context("config file not found")?;
+            let config = serde_json::from_slice::<Config>(&read_bounded(&path, 1 << 20)?)
+                .context("invalid node config")?;
+            let base = path.parent().context("config has no parent")?;
+            (config, base.to_owned())
+        }
+        [flag, root] if flag == "--root" => match Config::of_root(Path::new(root)) {
+            Ok(started) => started,
+            Err(error) => {
+                eprintln!("lattice-node: {root}: {error:#}");
+                std::process::exit(EXIT_CONFIGURATION);
+            }
+        },
+        _ => bail!("usage: lattice-node --root PATH | --config PATH"),
+    };
+    let base = base.as_path();
     if !config.rpc.ip().is_loopback() {
         bail!("operator RPC must bind a loopback address");
     }

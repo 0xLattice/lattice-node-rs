@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 pub enum StateRetention {
     #[default]
     All,
+    #[serde(alias = "recent")]
     Tip,
     None,
 }

@@ -19,6 +19,9 @@ pub struct Hosting {
 /// What no chain created here ends in: `A.genesis.json` holds the genesis
 /// transactions of `A`.
 pub const GENESIS: &str = ".genesis";
+/// Files of a running node in its storage.
+pub const RPC_ADDRESS: &str = ".rpc-address";
+pub const COOKIE: &str = ".cookie";
 #[derive(Clone, Debug)]
 pub struct Layout {
     pub root: PathBuf,
@@ -31,6 +34,13 @@ impl Layout {
         self.root.join("chains").join(NEXUS)
     }
     /// Outside the storage, so that wiping one keeps the other.
+    /// Where a node that runs says its operator API is, as a URL.
+    pub fn rpc_address(&self) -> PathBuf {
+        self.storage().join(RPC_ADDRESS)
+    }
+    pub fn cookie(&self) -> PathBuf {
+        self.storage().join(COOKIE)
+    }
     pub fn identity(&self) -> PathBuf {
         self.root.join("identity").join(format!("{NEXUS}.key"))
     }

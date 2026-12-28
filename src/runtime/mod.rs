@@ -12,7 +12,7 @@ pub mod transaction;
 pub mod serving;
 
 pub mod connections;
-mod creation;
+pub mod creation;
 pub mod lifecycle;
 pub mod merged_template;
 pub mod tokens;

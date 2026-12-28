@@ -137,8 +137,6 @@ candidates. Pinned Swift `LatticeNodeCommand.swift` similarly places explicit
 operator peers in overlay `bootstrapPeers`; Ivy maintains those peers separately
 from conditional seed discovery.
 
-The original `lattice-ctl-rs/tools/child-integration.py` regression also passes
-with `author_restarted=false`: the parent restarts and rotates its RPC cookie,
-the author resumes the exact saved signed commitment, the parent consumes its
-nonce once, and the surviving author synchronizes the carrier and child premine.
-This checks the reported application-visible failure without restarting the author.
+`lattice-ctl-rs/tools/host-integration.py` restarts the node a miner is
+connected to: the miner's node connects again by itself, and mines the
+transaction that was signed before the restart.

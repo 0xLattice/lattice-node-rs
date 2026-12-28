@@ -238,11 +238,7 @@ impl NodeStore {
     }
     /// Whether any block of this chain was ever accepted here.
     pub fn holds_blocks(&self, path: &[String]) -> Result<bool, StoreError> {
-        Ok(self.db.lock().unwrap().query_row(
-            "SELECT EXISTS(SELECT 1 FROM accepted_blocks WHERE chain_path=?1)",
-            [path_key(path)?],
-            |row| row.get(0),
-        )?)
+        holds_blocks(&self.db.lock().unwrap(), path)
     }
     /// Root-level recovery revision floor: count durable batches, never CAS volumes.
     pub fn revision_floor(&self, path: &[String]) -> Result<u64, StoreError> {
@@ -289,4 +285,18 @@ fn restates_weighed_block(existing: &[u8], new: &[u8]) -> Result<bool, StoreErro
     } else {
         Ok(false)
     }
+}
+
+fn holds_blocks(db: &Connection, path: &[String]) -> Result<bool, StoreError> {
+    let held = "SELECT EXISTS(SELECT 1 FROM accepted_blocks WHERE chain_path=?1)";
+    Ok(db.query_row(held, [path_key(path)?], |row| row.get(0))?)
+}
+/// The same of a stopped node's storage, whose lock the caller holds.
+pub fn stopped_holds_blocks(directory: &Path, path: &[String]) -> Result<bool, StoreError> {
+    let file = directory.join("state.db");
+    if !file.try_exists()? {
+        return Ok(false);
+    }
+    let mode = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE;
+    holds_blocks(&Connection::open_with_flags(file, mode)?, path)
 }

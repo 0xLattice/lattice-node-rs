@@ -12,7 +12,7 @@ Under the root:
 |---|---|
 | `lattice.json`, `config.d/<name>.json` | The settings |
 | `identity/Nexus.key` | The node's key, made at the first start |
-| `chains/Nexus/` | Its storage, with the operator API's `.cookie` |
+| `chains/Nexus/` | Its storage, with the operator API's `.cookie` and, while it runs, its URL in `.rpc-address` |
 | `specs/` | The files of the child chains created here |
 
 ## Changing it while the node runs

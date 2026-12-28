@@ -364,10 +364,10 @@ fn a_chain_that_cannot_start_does_not_stop_the_node() {
     assert_eq!(hosted(root, address)["chains"], json!(["Nexus/Beta"]));
     let cookie = std::fs::read_to_string(root.join("chains/Nexus/.cookie")).unwrap();
     let login = format!("Authorization: Basic {}\r\n", STANDARD.encode(cookie));
-    let log = answer(address, "GET /logs?tail=1", &login, "");
+    let log = answer(address, "GET /logs?tail=2", &login, "");
     let (_, said) = log.split_once("\r\n\r\n").unwrap();
     assert!(
-        said.lines().count() == 1 && said.contains("Nexus/Alpha/Child is not hosted"),
+        said.lines().count() == 2 && said.contains("Nexus/Alpha/Child is not hosted"),
         "{log}"
     );
     assert!(answer(address, "GET /logs?tail=0", &login, "").starts_with("HTTP/1.1 400"));

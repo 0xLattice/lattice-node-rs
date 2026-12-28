@@ -1,6 +1,5 @@
 //! Root node process entry point. Configuration paths are relative to the JSON file.
 use anyhow::{Context, bail};
-mod identity;
 use ivy_core::PeerEndpoint;
 use lattice_cashew::SerializedVolume;
 use lattice_node::config::{
@@ -551,7 +550,7 @@ async fn run(
     if let Some((layout, _)) = &owned {
         perform_requested_wipe(layout)?;
     }
-    let key = identity::load_or_create(&resolve(base, &config.identity_key))?;
+    let key = lattice_node::identity::load_or_create(&resolve(base, &config.identity_key))?;
     let mut host = start_with_hosted_overlay_configuration(
         HostConfig {
             directory: directory.clone(),
@@ -642,8 +641,11 @@ async fn run(
         let cookie_path = config
             .cookie_file
             .map(|p| resolve(base, &p))
-            .unwrap_or_else(|| directory.join(".cookie"));
+            .unwrap_or_else(|| directory.join(lattice_node::config::COOKIE));
         let cookie = Arc::new(Cookie::create(&cookie_path, config.allowed_origins)?);
+        // For whoever is beside the node: its port may be any.
+        let record = directory.join(lattice_node::config::RPC_ADDRESS);
+        lattice_node::config::write_durably(&record, format!("http://{address}\n").as_bytes())?;
         Ok::<_, anyhow::Error>((listener, address, cookie, public_listener, operator))
     }
     .await;
@@ -703,6 +705,11 @@ async fn run(
     for (listener, app, bound) in outside {
         servers.spawn(connections::serve(listener, app, bound, stopped()));
     }
+    lattice_node::log::say(&format!(
+        "lattice-node {}: peers at {}, operator API at {address}",
+        env!("CARGO_PKG_VERSION"),
+        host.overlay_addr
+    ));
     println!(
         "{}",
         serde_json::json!({"event":"ready","rpc":address.to_string(),"overlay":host.overlay_addr.to_string(),"webSocket":host.websocket_addr.map(|a| a.to_string()),"publicKey":host.public_key,"publicRead":public_address,"operator":operator_address})
@@ -731,6 +738,7 @@ async fn run(
         answered?;
     }
     drop(cookie);
+    let _ = std::fs::remove_file(directory.join(lattice_node::config::RPC_ADDRESS));
     match end {
         End::Signal(r) => r?,
         End::Host(r) => r??,

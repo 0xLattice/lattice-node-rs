@@ -1,5 +1,6 @@
 //! Node runtime, durable journals, and ordered effect execution.
 pub mod config;
+pub mod identity;
 pub mod log;
 pub mod private_file;
 pub mod storage;

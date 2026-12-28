@@ -282,6 +282,15 @@ impl OperatorConfig {
         })
     }
 }
+/// What `current` answers, for a node that does not run.
+pub fn stopped(settings: &MergedConfig) -> Value {
+    json!({
+        "spec": settings.topology,
+        "fragments": settings.layers,
+        "status": {"chains": chains(&settings.tree, &[], &BTreeMap::new()),
+            "pendingRestart": [], "errors": [], "inert": settings.inert}
+    })
+}
 impl Precondition {
     fn holds(&self, name: &str, current: Option<&str>) -> Result<(), Refusal> {
         if let Some(wanted) = &self.if_match

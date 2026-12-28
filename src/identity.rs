@@ -9,7 +9,7 @@ use std::{
 };
 const MAX_KEY_FILE: u64 = 16 * 1024;
 
-pub(crate) fn load_or_create(path: &Path) -> anyhow::Result<SigningKey> {
+pub fn load_or_create(path: &Path) -> anyhow::Result<SigningKey> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -26,7 +26,7 @@ pub(crate) fn load_or_create(path: &Path) -> anyhow::Result<SigningKey> {
             }
             let key = SigningKey::generate(&mut rand_core::OsRng);
             // Never replace an existing identity, including a competing creator.
-            let mut file = lattice_node::private_file::create(path)?;
+            let mut file = crate::private_file::create(path)?;
             file.write_all(hex::encode(key.to_bytes()).as_bytes())?;
             file.sync_all()?;
             return Ok(key);

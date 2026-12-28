@@ -52,6 +52,8 @@ struct State {
     chain_errors: BTreeMap<String, String>,
     /// Why the last reload was not used.
     reload_error: Option<String>,
+    /// Why there is no listener for other machines, where one is wanted.
+    listen_error: Option<String>,
 }
 pub struct OperatorConfig {
     layout: Layout,
@@ -73,6 +75,7 @@ impl OperatorConfig {
                 applied: None,
                 chain_errors: BTreeMap::new(),
                 reload_error: None,
+                listen_error: None,
             }),
         })
     }
@@ -81,6 +84,10 @@ impl OperatorConfig {
         self.converge(&mut *self.state.lock().await).await;
     }
 
+    /// The listener for other machines could not be opened.
+    pub async fn not_listening(&self, why: String) {
+        self.state.lock().await.listen_error = Some(why);
+    }
     pub async fn current(&self) -> Value {
         self.describe(&*self.state.lock().await).await
     }
@@ -249,7 +256,7 @@ impl OperatorConfig {
             "status": {
                 "chains": chains(&state.wanted.tree, &running, &state.chain_errors),
                 "pendingRestart": waiting(&self.started, &state.wanted.topology),
-                "errors": state.reload_error.iter().collect::<Vec<_>>(),
+                "errors": state.reload_error.iter().chain(&state.listen_error).collect::<Vec<_>>(),
                 "inert": state.wanted.inert,
             }
         })

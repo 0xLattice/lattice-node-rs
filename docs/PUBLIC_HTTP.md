@@ -88,3 +88,11 @@ implemented; see [READ_ENDPOINTS.md](READ_ENDPOINTS.md). The listener address is
 never used to guess the advertised URL. An independent storage health snapshot
 remains work.
 No public deployment or Internet load test has been performed.
+
+## Connections
+
+The public listener holds 512 connections at a time and the operator listener
+for other machines 64; more wait. One that sends and takes nothing for 75
+seconds is closed. The loopback operator API has no such bound, so that it
+answers whatever strangers do. On Unix the node raises its own limit of open
+files at start, as far as the system lets it, up to 10240.

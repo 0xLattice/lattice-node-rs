@@ -214,7 +214,9 @@ impl Network {
         overlay: OverlayConfig,
     ) -> anyhow::Result<Self> {
         overlay.resources.validate()?;
-        let listener = TcpListener::bind(address).await?;
+        let listener = TcpListener::bind(address)
+            .await
+            .map_err(|error| anyhow::anyhow!("listen: {address}: {error}"))?;
         let address = listener.local_addr()?;
         let mut config = Config::new(key);
         let public_key = config.peer_key().hex();

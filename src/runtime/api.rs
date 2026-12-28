@@ -145,6 +145,7 @@ impl Drop for Cookie {
         }
     }
 }
+const LARGEST_BODY: usize = 2 << 20;
 /// Who may use a listener.
 #[derive(Clone)]
 enum Access {
@@ -221,16 +222,18 @@ async fn dispatch(State(state): State<ApiState>, request: Request) -> Response {
     }
     response
 }
-async fn authorized(state: &ApiState, request: Request) -> Response {
+async fn authorized(state: &ApiState, mut request: Request) -> Response {
     let path = request.uri().path().to_owned();
     let method = request.method().clone();
     let health = path == "/health" && (method == Method::GET || method == Method::HEAD);
     let remote = matches!(state.access, Access::Remote(..));
     let mut credentials = request.headers().get_all("authorization").iter();
     let credential = match (credentials.next(), credentials.next()) {
-        (Some(only), None) => only.to_str().ok(),
+        (Some(only), None) => only.to_str().ok().map(str::to_owned),
         _ => None,
     };
+    let credential = credential.as_deref();
+    let mut revoked = None;
     // Who the caller is, so a client offers only what its credential may do.
     let caller = match &state.access {
         Access::Loopback(cookie) if health || cookie.accepts(credential) => {
@@ -243,17 +246,34 @@ async fn authorized(state: &ApiState, request: Request) -> Response {
             );
         }
         Access::Remote(tokens, _) => {
-            let Some(token) = credential.and_then(|value| tokens.named_by(value)) else {
-                return error(
-                    StatusCode::UNAUTHORIZED,
-                    "the operator listener requires a bearer token",
-                );
+            let allowed = || {
+                let Some(token) = credential.and_then(|value| tokens.named_by(value)) else {
+                    let why = "the operator listener requires a bearer token".to_owned();
+                    return Err((StatusCode::UNAUTHORIZED, why));
+                };
+                if !token.allows(method.as_str(), &path) {
+                    let why = format!("token {} may not use {method} {path}", token.name);
+                    return Err((StatusCode::FORBIDDEN, why));
+                }
+                Ok(token)
             };
-            if !token.allows(method.as_str(), &path) {
-                let why = format!("token {} may not use {method} {path}", token.name);
-                return error(StatusCode::FORBIDDEN, &why);
+            if let Err((status, why)) = allowed() {
+                return error(status, &why);
             }
-            token.describe()
+            // A body may take its time, and the token be revoked meanwhile.
+            let (parts, sent) = request.into_parts();
+            let bytes = match body(sent, LARGEST_BODY).await {
+                Ok(bytes) => bytes,
+                Err((status, why)) => return error(status, why),
+            };
+            request = Request::from_parts(parts, bytes.into());
+            let token = match allowed() {
+                Ok(token) => token,
+                Err((status, why)) => return error(status, &why),
+            };
+            let caller = token.describe();
+            revoked = Some(tokens.clone().revoked(token));
+            caller
         }
     };
     if health {
@@ -274,6 +294,10 @@ async fn authorized(state: &ApiState, request: Request) -> Response {
     {
         use axum::response::sse::{Event, KeepAlive, Sse};
         use futures_util::StreamExt;
+        let digests = match revoked {
+            Some(revoked) => digests.take_until(revoked).boxed(),
+            None => digests,
+        };
         let events = digests.map(|d| Ok::<_, std::convert::Infallible>(Event::default().data(d)));
         return Sse::new(events)
             .keep_alive(KeepAlive::new().text("keepalive"))
@@ -348,11 +372,8 @@ async fn authorized(state: &ApiState, request: Request) -> Response {
     serve(&state.backend, &state.slots, request).await
 }
 /// A request's body, or why there is none.
-async fn body(
-    request: Request,
-    maximum: usize,
-) -> Result<axum::body::Bytes, (StatusCode, &'static str)> {
-    let bytes = to_bytes(request.into_body(), maximum);
+async fn body(body: Body, maximum: usize) -> Result<axum::body::Bytes, (StatusCode, &'static str)> {
+    let bytes = to_bytes(body, maximum);
     match tokio::time::timeout(Duration::from_secs(15), bytes).await {
         Ok(Ok(bytes)) => Ok(bytes),
         Ok(Err(_)) => Err((
@@ -398,7 +419,7 @@ async fn manage(tokens: Arc<Tokens>, path: &str, request: Request) -> Response {
     let changed = match (name, method) {
         (None, Method::GET | Method::HEAD) => Ok(tokens.list()),
         (None, Method::POST) => {
-            let bytes = match body(request, 1 << 20).await {
+            let bytes = match body(request.into_body(), 1 << 20).await {
                 Ok(bytes) => bytes,
                 Err((status, why)) => return error(status, why),
             };
@@ -510,7 +531,7 @@ async fn configuration(
     };
     match method {
         Method::DELETE => answer(config.delete(name, condition).await),
-        Method::PUT => match body(request, 1 << 20).await {
+        Method::PUT => match body(request.into_body(), 1 << 20).await {
             Ok(bytes) => answer(config.put(name, bytes.into(), condition).await),
             Err((status, why)) => error(status, why),
         },
@@ -642,8 +663,12 @@ pub(super) async fn serve_with_submit(
             .unwrap_or(&path)
             .to_owned()
     };
-    let maximum_body = if path == "/pins" { 2 << 20 } else { 1 << 20 };
-    let bytes = match body(request, maximum_body).await {
+    let maximum_body = if path == "/pins" {
+        LARGEST_BODY
+    } else {
+        1 << 20
+    };
+    let bytes = match body(request.into_body(), maximum_body).await {
         Ok(bytes) => bytes,
         Err((status, why)) => return error(status, why),
     };

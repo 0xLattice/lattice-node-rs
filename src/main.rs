@@ -8,6 +8,7 @@ use lattice_node::config::{
 };
 use lattice_node::runtime::{
     api::{self, Cookie, RpcBackend, RpcFuture},
+    connections::Bounded,
     host::{
         DiscoveryConfig, FinalityWindows, HostConfig, HostHandle,
         start_with_hosted_overlay_configuration,
@@ -440,6 +441,8 @@ async fn main() -> anyhow::Result<ExitCode> {
             }
         });
     }
+    #[cfg(unix)]
+    lattice_node::runtime::connections::raise_open_files();
     let mut configured = false;
     match (run(&args, root, &mut configured, reload).await, root) {
         (Err(error), Some(root)) if !configured => {
@@ -607,19 +610,35 @@ async fn run(
     };
     let setup = async {
         let public_listener = match config.public_read {
-            Some(address) => Some(tokio::net::TcpListener::bind(address).await?),
+            Some(address) => Some(
+                tokio::net::TcpListener::bind(address)
+                    .await
+                    .with_context(|| format!("publicRead: {address}"))?,
+            ),
             None => None,
         };
         let operator = match plan.operator {
             Some(((host, port), tokens)) => {
-                let listener = tokio::net::TcpListener::bind((host.as_str(), port))
-                    .await
-                    .context("operatorListen")?;
-                Some((listener, Arc::new(tokens)))
+                // Its address may be a network's that is not up, and may have
+                // come from another machine: the node runs without it.
+                let listener = match tokio::net::TcpListener::bind((host.as_str(), port)).await {
+                    Ok(listener) => Some(listener),
+                    Err(error) => {
+                        let why = format!("operatorListen: {host}:{port}: {error}");
+                        lattice_node::log::say(&format!("lattice-node: {why}"));
+                        if let Some(config) = &owned {
+                            config.not_listening(why).await;
+                        }
+                        None
+                    }
+                };
+                (listener, Some(Arc::new(tokens)))
             }
-            None => None,
+            None => (None, None),
         };
-        let listener = tokio::net::TcpListener::bind(config.rpc).await?;
+        let listener = tokio::net::TcpListener::bind(config.rpc)
+            .await
+            .with_context(|| format!("rpc: {}", config.rpc))?;
         let address = listener.local_addr()?;
         let cookie_path = config
             .cookie_file
@@ -648,14 +667,16 @@ async fn run(
             tokens,
         ))
     };
-    let tokens = operator.as_ref().map(|(_, tokens)| tokens.clone());
-    let operators = backend(owned, tokens);
-    let mut apps = vec![(listener, api::router(operators.clone(), cookie.clone()))];
+    let (operator_listener, tokens) = operator;
+    let operators = backend(owned, tokens.clone());
+    let local = api::router(operators.clone(), cookie.clone());
+    let mut outside = vec![];
     let (mut public_address, mut operator_address) = (None, None);
-    if let Some((listener, tokens)) = operator {
+    if let (Some(listener), Some(tokens)) = (operator_listener, tokens) {
         operator_address = Some(listener.local_addr()?.to_string());
         let origins = config.operator_allowed_origins;
-        apps.push((listener, api::remote_router(operators, tokens, origins)));
+        let app = api::remote_router(operators, tokens, origins);
+        outside.push((Bounded::new(listener, 64), app));
     }
     if let Some(listener) = public_listener {
         public_address = Some(listener.local_addr()?.to_string());
@@ -666,19 +687,21 @@ async fn run(
             config.public_read_fetches,
             serving_in_flight_bytes,
         )?;
-        apps.push((listener, app));
+        outside.push((Bounded::new(listener, 512), app));
     }
     let (stop, _) = tokio::sync::watch::channel(false);
     let mut servers = tokio::task::JoinSet::new();
-    for (listener, app) in apps {
+    let stopped = || {
         let mut stopped = stop.subscribe();
-        servers.spawn(async move {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = stopped.wait_for(|stopped| *stopped).await;
-                })
-                .await
-        });
+        async move {
+            let _ = stopped.wait_for(|stopped| *stopped).await;
+        }
+    };
+    let serving = axum::serve(listener, local).with_graceful_shutdown(stopped());
+    servers.spawn(serving.into_future());
+    for (listener, app) in outside {
+        let serving = axum::serve(listener, app).with_graceful_shutdown(stopped());
+        servers.spawn(serving.into_future());
     }
     println!(
         "{}",

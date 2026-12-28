@@ -47,6 +47,9 @@ The operator API reads and changes the settings of a node started with
 `operatorTokens` names the file of its tokens. Both or neither; off by
 default. With `--config` the keys are the same.
 
+- **An address that cannot be listened on** is reported in the log and in
+  `status.errors`, and the node runs without this listener until it is started
+  again.
 - **It is plain HTTP.** Put it on a private network or behind a proxy that
   adds TLS, never on a public address by itself.
 - **Every request carries a token,** `/health` too: `Authorization: Bearer

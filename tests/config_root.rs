@@ -6,6 +6,7 @@ use std::{
     net::{TcpListener, TcpStream},
     path::Path,
     process::{Child, Command, Output, Stdio},
+    sync::atomic::{AtomicU16, Ordering},
 };
 
 struct Process(Child);
@@ -70,9 +71,19 @@ fn get(root: &Path, address: &str, path: &str) -> Value {
     assert_eq!(status, 200, "{body}");
     body
 }
+/// Below those a system gives to whoever asks for any, which another test
+/// could have by the time the node listens.
 fn free_ports() -> [u16; 3] {
-    let held = [(); 3].map(|()| TcpListener::bind("0.0.0.0:0").unwrap());
-    held.map(|listener| listener.local_addr().unwrap().port())
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let first = 20_000 + (std::process::id() % 400) as u16 * 30;
+    [(); 3].map(|()| {
+        loop {
+            let port = first + NEXT.fetch_add(1, Ordering::Relaxed);
+            if TcpListener::bind(("0.0.0.0", port)).is_ok() {
+                break port;
+            }
+        }
+    })
 }
 fn write(root: &Path, file: &str, object: Value) {
     let path = root.join(file);
@@ -605,6 +616,31 @@ fn another_machine_reaches_the_node_with_a_token_and_only_as_far_as_it_goes() {
     let (status, headers, _) = origin("https://dash.example");
     assert!(status == 200 && headers.contains("access-control-allow-origin"));
 
+    // A request under way when its token goes does nothing, and what the
+    // token opened ends.
+    let (_, going) = make(json!({"name":"going","role":"admin"}));
+    let open = |request: &str, length: usize| {
+        let mut stream = TcpStream::connect(&remote).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        write!(stream, "{request} HTTP/1.1\r\nHost: l\r\nConnection: close\r\nAuthorization: Bearer {going}\r\nContent-Length: {length}\r\n\r\n").unwrap();
+        stream
+    };
+    let mut events = open("GET /mining/events", 0);
+    let mut first = [0; 1];
+    events.read_exact(&mut first).unwrap();
+    let late = r#"{"name":"late","role":"admin"}"#;
+    let mut making = open("POST /tokens", late.len());
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(ask(&admin, "DELETE /tokens/going", ""), 200);
+    making.write_all(late.as_bytes()).unwrap();
+    let mut answer = String::new();
+    making.read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
+    assert_eq!(ask(&admin, "DELETE /tokens/late", ""), 404);
+    events.read_to_string(&mut answer).expect("the stream ends");
+
     assert_eq!(ask(&admin, "DELETE /tokens/dash", ""), 200);
     assert_eq!(
         ask(&read, "GET /status", ""),
@@ -624,8 +660,19 @@ fn another_machine_reaches_the_node_with_a_token_and_only_as_far_as_it_goes() {
     let (process, _) = start(root);
     assert_eq!(ask(&admin, "GET /status", ""), 200, "kept over a restart");
     drop(process);
-    std::fs::write(&file, "[{}]").unwrap();
+    // Without its address the node runs all the same, and says so.
+    let taken = TcpListener::bind(&remote).unwrap();
+    let (process, ready) = start(root);
+    assert_eq!(ready["operator"], Value::Null);
+    let status = get(root, &local, "/config")["status"].take();
+    assert!(
+        status["errors"][0].as_str().unwrap().contains(&remote),
+        "{status}"
+    );
+    drop((process, taken));
+    std::fs::write(&file, r#"["a-secret-put-here"]"#).unwrap();
     let (status, said) = refused(root);
+    assert!(!said.contains("a-secret"), "{said}");
     assert!(
         status == 78 && said.contains("tokens.json"),
         "{status} {said}"

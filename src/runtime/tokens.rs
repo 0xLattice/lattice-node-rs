@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 /// Where a route names a path parameter in braces. A path none of these
@@ -133,6 +133,7 @@ pub enum Refusal {
 pub struct Tokens {
     file: PathBuf,
     tokens: Mutex<Vec<Token>>,
+    changes: tokio::sync::watch::Sender<()>,
 }
 impl Tokens {
     /// The tokens `file` lists; none where there is no file yet.
@@ -142,7 +143,11 @@ impl Tokens {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
                 read => read?,
             };
-            let tokens: Vec<Token> = serde_json::from_slice(&bytes)?;
+            // Not what it found there: that may be a token itself.
+            let tokens: Vec<Token> = serde_json::from_slice(&bytes).map_err(|error| {
+                let (line, column) = (error.line(), error.column());
+                anyhow::anyhow!("not a list of tokens at line {line} column {column}")
+            })?;
             let (mut names, mut hashes) = (BTreeSet::new(), BTreeSet::new());
             for token in &tokens {
                 token.check()?;
@@ -156,7 +161,15 @@ impl Tokens {
         Ok(Self {
             file: file.to_owned(),
             tokens: Mutex::new(tokens),
+            changes: Default::default(),
         })
+    }
+    /// Waits until `token` is no longer one of these.
+    pub async fn revoked(self: Arc<Self>, token: Token) {
+        let mut changes = self.changes.subscribe();
+        while self.tokens.lock().unwrap().contains(&token) {
+            let _ = changes.changed().await;
+        }
     }
     /// The token an `Authorization: Bearer <token>` value names.
     pub fn named_by(&self, authorization: &str) -> Option<Token> {
@@ -234,6 +247,7 @@ impl Tokens {
             .and_then(|bytes| write_private(&self.file, &bytes))
             .map_err(|error| Refusal::Failed(format!("{}: {error}", self.file.display())))?;
         *tokens = next;
+        self.changes.send_replace(());
         Ok(())
     }
 }

@@ -92,7 +92,8 @@ No public deployment or Internet load test has been performed.
 ## Connections
 
 The public listener holds 512 connections at a time and the operator listener
-for other machines 64; more wait. One that sends and takes nothing for 75
+for other machines 64, or a quarter and an eighth of the open files the system
+allows the node where that is fewer; more wait. One that sends and takes nothing for 75
 seconds is closed. The loopback operator API has no such bound, so that it
 answers whatever strangers do. On Unix the node raises its own limit of open
 files at start, as far as the system lets it, up to 10240.

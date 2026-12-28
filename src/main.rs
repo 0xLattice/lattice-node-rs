@@ -8,7 +8,7 @@ use lattice_node::config::{
 };
 use lattice_node::runtime::{
     api::{self, Cookie, RpcBackend, RpcFuture},
-    connections::Bounded,
+    connections::{Bounded, raise_open_files},
     host::{
         DiscoveryConfig, FinalityWindows, HostConfig, HostHandle,
         start_with_hosted_overlay_configuration,
@@ -441,8 +441,6 @@ async fn main() -> anyhow::Result<ExitCode> {
             }
         });
     }
-    #[cfg(unix)]
-    lattice_node::runtime::connections::raise_open_files();
     let mut configured = false;
     match (run(&args, root, &mut configured, reload).await, root) {
         (Err(error), Some(root)) if !configured => {
@@ -468,6 +466,7 @@ async fn run(
         );
         return Ok(ExitCode::SUCCESS);
     }
+    let open_files = raise_open_files();
     let mut owned = None;
     let (config, base) = match (root, args) {
         (Some(root), _) => {
@@ -670,13 +669,15 @@ async fn run(
     let (operator_listener, tokens) = operator;
     let operators = backend(owned, tokens.clone());
     let local = api::router(operators.clone(), cookie.clone());
+    // At most 3/8 of the files: the rest are for the chains, the peers and
+    // whoever is beside the node.
     let mut outside = vec![];
     let (mut public_address, mut operator_address) = (None, None);
     if let (Some(listener), Some(tokens)) = (operator_listener, tokens) {
         operator_address = Some(listener.local_addr()?.to_string());
         let origins = config.operator_allowed_origins;
         let app = api::remote_router(operators, tokens, origins);
-        outside.push((Bounded::new(listener, 64), app));
+        outside.push((Bounded::new(listener, 64.min(open_files / 8)), app));
     }
     if let Some(listener) = public_listener {
         public_address = Some(listener.local_addr()?.to_string());
@@ -687,7 +688,7 @@ async fn run(
             config.public_read_fetches,
             serving_in_flight_bytes,
         )?;
-        outside.push((Bounded::new(listener, 512), app));
+        outside.push((Bounded::new(listener, 512.min(open_files / 4)), app));
     }
     let (stop, _) = tokio::sync::watch::channel(false);
     let mut servers = tokio::task::JoinSet::new();

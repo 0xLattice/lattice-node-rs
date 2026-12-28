@@ -114,20 +114,32 @@ impl AsyncWrite for Connection {
 }
 
 /// Allows the process as many open files as the system lets it have, up to
-/// what a node with many chains and connections uses. macOS gives 256.
-#[cfg(unix)]
-pub fn raise_open_files() {
-    const WANTED: libc::rlim_t = 10_240;
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: both calls only read or write the struct they are given.
-    unsafe {
-        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < WANTED {
-            limit.rlim_cur = limit.rlim_max.min(WANTED);
-            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+/// what a node with many chains and connections uses, and says how many that
+/// is. macOS gives 256 unasked.
+pub fn raise_open_files() -> usize {
+    const WANTED: u32 = 10_240;
+    #[cfg(unix)]
+    {
+        let wanted = libc::rlim_t::from(WANTED);
+        let mut limit = libc::rlimit {
+            rlim_cur: wanted,
+            rlim_max: 0,
+        };
+        // SAFETY: each call only reads or writes the struct it is given.
+        unsafe {
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < wanted {
+                let held = limit.rlim_cur;
+                limit.rlim_cur = limit.rlim_max.min(wanted);
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                    limit.rlim_cur = held;
+                }
+            }
         }
+        limit.rlim_cur.min(wanted) as usize
+    }
+    #[cfg(not(unix))]
+    {
+        WANTED as usize
     }
 }
 

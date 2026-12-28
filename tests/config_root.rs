@@ -6,8 +6,15 @@ use std::{
     net::{TcpListener, TcpStream},
     path::Path,
     process::{Child, Command, Output, Stdio},
-    sync::atomic::{AtomicU16, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicU16, Ordering},
+    },
 };
+
+/// Held to start a node and to try a port: on macOS a node started meanwhile
+/// would inherit the socket the port is tried with, and keep the port.
+static SPAWNING: Mutex<()> = Mutex::new(());
 
 struct Process(Child);
 impl Drop for Process {
@@ -23,7 +30,10 @@ fn node(root: &Path) -> Command {
 }
 /// The node with what it says once it is ready.
 fn start(root: &Path) -> (Process, Value) {
-    let mut child = node(root).spawn().unwrap();
+    let mut child = {
+        let _alone = SPAWNING.lock().unwrap();
+        node(root).spawn().unwrap()
+    };
     let mut line = String::new();
     let mut out = BufReader::new(child.stdout.take().unwrap());
     let process = Process(child);
@@ -33,7 +43,11 @@ fn start(root: &Path) -> (Process, Value) {
 }
 /// A start that must fail.
 fn refused(root: &Path) -> (i32, String) {
-    let Output { status, stderr, .. } = node(root).stderr(Stdio::piped()).output().unwrap();
+    let child = {
+        let _alone = SPAWNING.lock().unwrap();
+        node(root).stderr(Stdio::piped()).spawn().unwrap()
+    };
+    let Output { status, stderr, .. } = child.wait_with_output().unwrap();
     let said = String::from_utf8(stderr).unwrap();
     (status.code().unwrap(), said)
 }
@@ -75,7 +89,8 @@ fn get(root: &Path, address: &str, path: &str) -> Value {
 /// could have by the time the node listens.
 fn free_ports() -> [u16; 3] {
     static NEXT: AtomicU16 = AtomicU16::new(0);
-    let first = 20_000 + (std::process::id() % 400) as u16 * 30;
+    let _alone = SPAWNING.lock().unwrap();
+    let first = 20_000 + (std::process::id() % 120) as u16 * 100;
     [(); 3].map(|()| {
         loop {
             let port = first + NEXT.fetch_add(1, Ordering::Relaxed);

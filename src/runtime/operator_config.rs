@@ -184,10 +184,12 @@ impl OperatorConfig {
                 state.wanted = wanted;
                 state.reload_error = None;
                 self.converge(&mut state).await;
-                eprintln!("lattice-node: configuration read again");
+                crate::log::say("lattice-node: configuration read again");
             }
             Err(error) => {
-                eprintln!("lattice-node: configuration not read again: {error:#}");
+                crate::log::say(&format!(
+                    "lattice-node: configuration not read again: {error:#}"
+                ));
                 state.reload_error = Some(format!("reload: {error:#}"));
             }
         }
@@ -236,7 +238,7 @@ impl OperatorConfig {
             .map(|chain| (chain, reason.clone()))
             .collect();
         for (chain, error) in &state.chain_errors {
-            eprintln!("lattice-node: {chain} is not hosted: {error}");
+            crate::log::say(&format!("lattice-node: {chain} is not hosted: {error}"));
         }
     }
     async fn describe(&self, state: &State) -> Value {

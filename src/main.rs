@@ -443,7 +443,7 @@ async fn main() -> anyhow::Result<ExitCode> {
     let mut configured = false;
     match (run(&args, root, &mut configured, reload).await, root) {
         (Err(error), Some(root)) if !configured => {
-            eprintln!("lattice-node: {root}: {error:#}");
+            lattice_node::log::say(&format!("lattice-node: {root}: {error:#}"));
             Ok(ExitCode::from(EXIT_CONFIGURATION))
         }
         (ended, _) => ended,
@@ -471,7 +471,7 @@ async fn run(
             let layout = Layout::new(std::fs::canonicalize(root)?);
             let merged = MergedConfig::load(&layout.root)?;
             for note in &merged.inert {
-                eprintln!("lattice-node: configuration: {note}");
+                lattice_node::log::say(&format!("lattice-node: configuration: {note}"));
             }
             let config = Config::of_host(&layout, &merged.topology)?;
             let base = layout.root.clone();

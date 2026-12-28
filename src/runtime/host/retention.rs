@@ -25,15 +25,15 @@ impl Host {
         if policy.state == StateRetention::Tip {
             for (path, tip) in &tips {
                 if let Err(e) = self.storage.keep_tip_state(tip, path) {
-                    eprintln!("retention state maintenance: {e}");
+                    crate::log::say(&format!("retention state maintenance: {e}"));
                 }
             }
         }
         if let Err(e) = self.storage.reconcile_read_scopes(policy.state) {
-            eprintln!("retention reads maintenance: {e}");
+            crate::log::say(&format!("retention reads maintenance: {e}"));
         }
         if let Err(e) = self.storage.release_old_bodies(policy.bodies, &tips) {
-            eprintln!("retention bodies maintenance: {e}");
+            crate::log::say(&format!("retention bodies maintenance: {e}"));
         }
     }
 }

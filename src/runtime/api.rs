@@ -297,6 +297,12 @@ async fn authorized(state: &ApiState, request: Request) -> Response {
         }
         return end(&state.backend, &path);
     }
+    if path == "/logs" {
+        if method != Method::GET && method != Method::HEAD {
+            return error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+        }
+        return logs(request.uri().query().unwrap_or_default());
+    }
     if path == "/disk"
         && let Some(storage) = state.backend.storage()
     {
@@ -355,6 +361,35 @@ async fn body(
         )),
         Err(_) => Err((StatusCode::REQUEST_TIMEOUT, "request body timed out")),
     }
+}
+/// The end of the node's log: `tail` lines of it, 200 unless said.
+fn logs(query: &str) -> Response {
+    let mut lines = 200;
+    for (key, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
+        match key {
+            "tail" => match value.parse() {
+                Ok(count) if count > 0 => lines = count,
+                _ => {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        "tail is a positive number of lines",
+                    );
+                }
+            },
+            "file" if value != "node" => {
+                return error(
+                    StatusCode::NOT_FOUND,
+                    "the node serves its own log only: node",
+                );
+            }
+            _ => {}
+        }
+    }
+    let headers = [
+        ("content-type", "text/plain; charset=utf-8"),
+        ("cache-control", "no-store"),
+    ];
+    (headers, crate::log::tail(lines)).into_response()
 }
 /// Lists, makes and revokes tokens.
 async fn manage(tokens: Arc<Tokens>, path: &str, request: Request) -> Response {

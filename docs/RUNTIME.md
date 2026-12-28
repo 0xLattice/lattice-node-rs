@@ -81,6 +81,9 @@ cookie intact. SIGINT and SIGTERM stop the HTTP listener and host.
   disk would not start it, or when a stop or restart is under way.
 - `POST /wipe` (`--root` only): a restart that deletes the chains' data before
   the storage is opened. The identity, the settings and `specs/` stay.
+- `GET /logs`: the end of the node's log as text, `?tail=` lines of it (200).
+  What it says goes to standard error, with the time; the last 10000 lines
+  since its start are kept in memory for this, and no file is written.
 - `GET /disk`: bytes on disk of each part of the storage, and the free space.
 - `GET /mining/events`: server-sent events, one when newer work is worth fetching.
 - `POST /mining/templates`: `{ "recipients": [] }` or the supported root

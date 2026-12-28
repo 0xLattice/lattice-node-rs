@@ -234,9 +234,9 @@ impl Network {
                 match websocket::Listener::bind(address).await {
                     Ok(listener) => Some(listener),
                     Err(error) => {
-                        eprintln!(
+                        crate::log::say(&format!(
                             "lattice-node: not listening for WebSocket and STUN on {address}: {error}"
-                        );
+                        ));
                         None
                     }
                 }

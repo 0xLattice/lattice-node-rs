@@ -52,14 +52,18 @@ fn call(
     send(address, request, &login, body)
 }
 fn send(address: &str, request: &str, headers: &str, body: &str) -> (u16, String, Value) {
+    let response = answer(address, request, headers, body);
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    let status = headers.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, headers.into(), serde_json::from_str(body).unwrap())
+}
+fn answer(address: &str, request: &str, headers: &str, body: &str) -> String {
     let mut stream = TcpStream::connect(address).unwrap();
     let length = body.len();
     write!(stream, "{request} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {length}\r\n{headers}\r\n{body}").unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
-    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
-    let status = headers.split(' ').nth(1).unwrap().parse().unwrap();
-    (status, headers.into(), serde_json::from_str(body).unwrap())
+    response
 }
 fn get(root: &Path, address: &str, path: &str) -> Value {
     let (status, _, body) = call(root, address, &format!("GET {path}"), "", "");
@@ -329,6 +333,15 @@ fn a_chain_that_cannot_start_does_not_stop_the_node() {
     let (process, ready) = start(root);
     let address = ready["rpc"].as_str().unwrap();
     assert_eq!(hosted(root, address)["chains"], json!(["Nexus/Beta"]));
+    let cookie = std::fs::read_to_string(root.join("chains/Nexus/.cookie")).unwrap();
+    let login = format!("Authorization: Basic {}\r\n", STANDARD.encode(cookie));
+    let log = answer(address, "GET /logs?tail=1", &login, "");
+    let (_, said) = log.split_once("\r\n\r\n").unwrap();
+    assert!(
+        said.lines().count() == 1 && said.contains("Nexus/Alpha/Child is not hosted"),
+        "{log}"
+    );
+    assert!(answer(address, "GET /logs?tail=0", &login, "").starts_with("HTTP/1.1 400"));
     let config = get(root, address, "/config");
     let chains = config["status"]["chains"].as_array().unwrap();
     let alpha = chains.iter().find(|c| c["path"] == "Nexus/Alpha").unwrap();

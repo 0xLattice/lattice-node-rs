@@ -83,15 +83,18 @@ pub fn perform_requested_wipe(layout: &Layout) -> anyhow::Result<()> {
             } else if let Err(error) = std::fs::remove_dir_all(&path) {
                 // Not the node's, whose storage is files: a disk's own
                 // lost+found, say.
-                eprintln!("lattice-node: not wiped: {}: {error}", path.display());
+                crate::log::say(&format!(
+                    "lattice-node: not wiped: {}: {error}",
+                    path.display()
+                ));
             }
         }
     }
     remove_durably(&request)?;
-    eprintln!(
+    crate::log::say(&format!(
         "lattice-node: storage wiped as asked ({}); the identity and the settings are kept",
         storage.display()
-    );
+    ));
     Ok(())
 }
 

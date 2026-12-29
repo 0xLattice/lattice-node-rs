@@ -418,8 +418,23 @@ async fn stop_signal() -> anyhow::Result<()> {
     }
     Ok(())
 }
-#[tokio::main]
-async fn main() -> anyhow::Result<ExitCode> {
+/// A state may be as deep as the keys written to it make it, and going through
+/// it takes stack for each level. Threads take memory only for what they use.
+const STACK: usize = 64 << 20;
+fn main() -> anyhow::Result<ExitCode> {
+    let node = || {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_stack_size(STACK)
+            .build()
+            .expect("starting the runtime")
+            .block_on(serve())
+    };
+    let main = std::thread::Builder::new().stack_size(STACK).spawn(node);
+    let ended = main.expect("starting the node's thread").join();
+    ended.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+async fn serve() -> anyhow::Result<ExitCode> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let root = match args.as_slice() {
         [flag, root] if flag == "--root" => Some(root.as_str()),

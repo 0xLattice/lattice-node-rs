@@ -517,6 +517,36 @@ impl Network {
         );
         Ok(())
     }
+    /// One announced by `peer`, outside the budget of blocks: how many there are
+    /// and how large is the caller's to bound.
+    pub(crate) async fn fetch_transaction(
+        &mut self,
+        tag: u64,
+        root: String,
+        peer: &PeerId,
+        maximum_bytes: usize,
+    ) -> anyhow::Result<()> {
+        let Some(session) = self.session(peer).filter(|s| s.ready) else {
+            self.requeue_unavailable(tag);
+            return Ok(());
+        };
+        let peers = vec![session.peer.clone()];
+        self.request(
+            Request::FetchFromSessions {
+                root_cid: root.clone(),
+                bundle: false,
+                peers,
+                maximum_archive_bytes: maximum_bytes,
+                maximum_entries: u16::MAX,
+            },
+            Some(Pending::Fetch {
+                tag,
+                root,
+                reservation: None,
+            }),
+        )
+        .await
+    }
     /// A dependency fetch within a worker's already reserved acquisition session.
     pub(crate) async fn fetch_reserved(
         &mut self,

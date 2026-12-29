@@ -19,6 +19,7 @@ mod proofs;
 mod reads;
 mod retention;
 mod templates;
+mod transactions;
 mod validation;
 use super::network::{Network, NetworkEvent};
 pub use crate::core::finality::FinalityWindows;
@@ -230,6 +231,7 @@ struct Host {
     ledger: super::serving::ServingLedger,
     last_ledger_save: std::time::Instant,
     fetches: BTreeMap<u64, Fetch>,
+    announced: transactions::TransactionFetches,
     served: BTreeMap<u64, (PeerId, u64)>,
     replies: BTreeMap<u64, oneshot::Sender<(u16, Value)>>,
     child_build_replies: BTreeMap<u64, Vec<String>>,
@@ -456,6 +458,7 @@ async fn start_inner(
         ledger,
         last_ledger_save: std::time::Instant::now(),
         fetches: BTreeMap::new(),
+        announced: Default::default(),
         served: BTreeMap::new(),
         replies: BTreeMap::new(),
         child_build_replies: BTreeMap::new(),
@@ -660,23 +663,7 @@ impl Host {
             }
             NetworkEvent::Message(peer, topic, bytes) => {
                 if topic == super::handshake::TRANSACTION_AVAILABLE {
-                    // Which chain it is for is known once it is fetched.
-                    if self
-                        .seen
-                        .keys()
-                        .any(|path| self.takes_peer_transactions(path))
-                        && let Ok(value) = wire::decode_json_value(&bytes)
-                        && let Some(cid) = value
-                            .get("volumeRootCID")
-                            .and_then(Value::as_str)
-                            .filter(|cid| lattice_cashew::canonical_cid(cid).is_ok())
-                    {
-                        let cid = cid.to_owned();
-                        let id = self.id()?;
-                        self.fetches
-                            .insert(id, Fetch::Transaction(peer.clone(), cid.clone()));
-                        self.network.fetch(id, cid, false, Some(&peer)).await?;
-                    }
+                    self.transaction_announced(peer, &bytes).await?;
                 } else {
                     match self.chain.received_wire(&peer, &topic, &bytes, now()) {
                         Ok(WireDispatch::Applied(effects)) => {
@@ -841,6 +828,7 @@ impl Host {
                             self.queue.push_back(Work::Chain(effects));
                         }
                         Fetch::Transaction(peer, cid) => {
+                            self.announced.ended(&cid, volumes.is_some());
                             if volumes.is_some()
                                 && let Ok(header) = Header::<Transaction>::from_cid(&cid)
                                     .and_then(|h| h.resolve(self.storage.as_ref(), None))

@@ -383,3 +383,67 @@ async fn a_peers_transaction_is_taken_once_the_chain_has_caught_up() {
     }
     panic!("not taken: {}", on.status("Nexus").await);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn transactions_announced_and_never_sent_hold_up_no_other_fetch() {
+    let mut on = Fixture::new(&[]).await;
+    let request = on.asked_for_log(&nexus()).await;
+    on.send_log(request, &[], false).await;
+    on.run(Duration::from_millis(300)).await;
+    let status = on.status("Nexus").await;
+    assert_eq!(status["sync"]["synced"], true);
+
+    let genesis = status["nexusGenesisCID"].as_str().unwrap();
+    let storage = Arc::new(
+        NodeStorage::open(on.dirs[1].path().join("other").as_path(), genesis, "peer").unwrap(),
+    );
+    let wanted = Volume::new(WasmPolicyModule { bytes: vec![7; 50] }).unwrap();
+    let volumes = lattice_cashew::volume::serialize_recursive(&wanted, &()).unwrap();
+    storage.cache_volumes("wanted", &volumes).unwrap();
+    let mut other = Network::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        ed25519_dalek::SigningKey::from_bytes(&[73; 32]),
+        genesis.to_owned(),
+        storage,
+    )
+    .await
+    .unwrap();
+    other
+        .connect(ivy_core::PeerEndpoint {
+            public_key: on.node.public_key.clone(),
+            host: "127.0.0.1".into(),
+            port: on.node.overlay_addr.port(),
+        })
+        .await
+        .unwrap();
+    let (ready, is_ready) = tokio::sync::oneshot::channel();
+    let serving = tokio::spawn(async move {
+        let mut ready = Some(ready);
+        loop {
+            if let Some(NetworkEvent::Ready(_)) = other.next().await.unwrap() {
+                let _ = ready.take().map(|ready| ready.send(()));
+            }
+        }
+    });
+    is_ready.await.unwrap();
+
+    let id = on.id.clone().unwrap();
+    for n in 0..200 {
+        let cid = lattice_cashew::cid_for_bytes(0x71, format!("none {n}").as_bytes());
+        let announce = serde_json::to_vec(&json!({"volumeRootCID":cid})).unwrap();
+        let topic = TRANSACTION_AVAILABLE.into();
+        on.peer.send(id.clone(), topic, announce, 0).await.unwrap();
+    }
+    // They are sent, and then this peer answers nothing.
+    let _ = tokio::time::timeout(Duration::from_millis(1), on.peer.next()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let route = format!("/fetch/{}", wanted.0.raw_cid);
+    let fetched = on.node.handle.request(&route, Value::Null);
+    let (code, answer) = tokio::time::timeout(Duration::from_secs(5), fetched)
+        .await
+        .expect("it waits for the peer that is silent")
+        .unwrap();
+    assert_eq!(code, 200, "{answer}");
+    serving.abort();
+    on.stop().await;
+}

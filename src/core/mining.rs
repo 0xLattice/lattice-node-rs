@@ -242,6 +242,9 @@ impl MiningState {
     pub fn tip_cid(&self) -> &str {
         &self.tip_cid
     }
+    pub fn spec(&self) -> Option<&ChainSpec> {
+        self.spec.as_ref()
+    }
     pub fn set_spec(&mut self, spec: Option<ChainSpec>) {
         self.spec = spec
     }

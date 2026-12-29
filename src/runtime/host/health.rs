@@ -128,6 +128,9 @@ impl Host {
     pub(super) fn takes_peer_transactions(&self, path: &[String]) -> bool {
         self.seen.get(path).is_some_and(|seen| seen.synced)
     }
+    pub(super) fn tips(&self) -> Vec<String> {
+        self.seen.values().map(|seen| seen.tip.clone()).collect()
+    }
     /// Every hosted chain's body window.
     pub(super) fn body_windows(&self) -> Windows {
         let mut windows = Windows::from([(vec!["Nexus".into()], self.chain.body_window())]);

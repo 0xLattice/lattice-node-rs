@@ -65,6 +65,17 @@ impl Unwritten {
         storage.cache_batch(&volumes.into_values().collect::<Vec<_>>(), &jobs, &stored)
     }
 }
+struct StateWalk<'a> {
+    db: &'a Connection,
+    source: &'a Sources<'a>,
+    unwritten: &'a mut Unwritten,
+    /// What was fetched and is not come upon yet.
+    unreached: &'a mut BTreeSet<String>,
+    /// Whether kept state is gone through too.
+    whole: bool,
+    /// Whether this is for what a first time did not reach.
+    again: bool,
+}
 struct Sources<'a> {
     snapshot: &'a DiskReadSnapshot,
     /// In the order of their roots.
@@ -142,7 +153,7 @@ impl ConnectionContent {
         acquired: &[SerializedVolume],
         reads: &BTreeMap<String, Vec<u8>>,
     ) -> Result<(), StoreError> {
-        self.gather(header, acquired, reads)?;
+        self.gather(header, acquired, reads, &reads.keys().cloned().collect())?;
         self.write_gathered()
     }
     /// Leases all that was gathered, in one write.
@@ -153,11 +164,15 @@ impl ConnectionContent {
             .unwrap()
             .write(&self.lease.storage)
     }
+    /// Of the state it leaves out what is kept for good, with all below it.
+    /// Unless some of what was `fetched` is then not reached: that may be what
+    /// was missing below, so all of the state is gone through.
     pub(crate) fn gather(
         &self,
         header: &BlockHeader,
         acquired: &[SerializedVolume],
         reads: &BTreeMap<String, Vec<u8>>,
+        fetched: &BTreeSet<String>,
     ) -> Result<(), StoreError> {
         let mut owned = acquired.to_vec();
         owned.extend(lattice_cashew::volume::serialize_recursive(header, &())?);
@@ -180,27 +195,36 @@ impl ConnectionContent {
             .storage
             .record_serving_bundle(&header.raw_cid, &source);
         let db = Connection::open("")?;
-        db.execute_batch("PRAGMA temp_store=FILE; PRAGMA cache_size=-1024; PRAGMA journal_mode=OFF; CREATE TABLE frontier(root TEXT PRIMARY KEY,done INTEGER NOT NULL DEFAULT 0); CREATE INDEX ready ON frontier(done,root); CREATE TABLE states(state TEXT,root TEXT,header BLOB,done INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(state,root)); CREATE INDEX state_ready ON states(state,done,root);")?;
+        db.execute_batch("PRAGMA temp_store=FILE; PRAGMA cache_size=-1024; PRAGMA journal_mode=OFF; CREATE TABLE frontier(root TEXT PRIMARY KEY,done INTEGER NOT NULL DEFAULT 0); CREATE INDEX ready ON frontier(done,root); CREATE TABLE states(state TEXT,root TEXT,header BLOB,done INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(state,root)); CREATE INDEX state_ready ON states(state,done,root); CREATE INDEX state_root ON states(root,done);")?;
         let mut unwritten = self.lease.unwritten.lock().unwrap();
+        let mut unreached = fetched.clone();
+        let mut walk = StateWalk {
+            db: &db,
+            source: &source,
+            unwritten: &mut unwritten,
+            unreached: &mut unreached,
+            whole: self.lease.storage.retention_policy().state != StateRetention::All,
+            again: false,
+        };
         if let Some(block) = header.node.as_deref() {
-            self.preserve_state(&db, &source, &block.post_state, &mut unwritten)?;
+            self.preserve_states(&mut walk, block)?;
         }
-        db.execute("INSERT INTO frontier(root) VALUES(?1)", [&header.raw_cid])?;
+        db.prepare_cached("INSERT INTO frontier(root) VALUES(?1)")?
+            .execute([&header.raw_cid])?;
+        let mut blocks = vec![];
         loop {
             let root: Option<String> = db
-                .query_row(
-                    "SELECT root FROM frontier WHERE done=0 ORDER BY root LIMIT 1",
-                    [],
-                    |r| r.get(0),
-                )
+                .prepare_cached("SELECT root FROM frontier WHERE done=0 ORDER BY root LIMIT 1")?
+                .query_row([], |r| r.get(0))
                 .optional()?;
             let Some(root) = root else {
                 break;
             };
-            db.execute("UPDATE frontier SET done=1 WHERE root=?1", [&root])?;
+            db.prepare_cached("UPDATE frontier SET done=1 WHERE root=?1")?
+                .execute([&root])?;
             let volume = match self.snapshot.fetch_volume(&root)? {
                 Some(volume) => {
-                    unwritten.stored.insert(root.clone());
+                    walk.unwritten.stored.insert(root.clone());
                     Some(volume)
                 }
                 None => match owned.binary_search_by(|v| v.root.cmp(&root)) {
@@ -222,54 +246,105 @@ impl ConnectionContent {
             // Child bodies are anticipatory dependencies. Malformed/unavailable
             // child data cannot change the already-authenticated root verdict.
             for (cid, bytes) in &volume.entries {
+                walk.unreached.remove(cid);
                 if let Ok(block) = cbor::decode::<Block>(bytes) {
                     self.lease.storage.record_serving_bundle(cid, &source);
-                    self.preserve_state(&db, &source, &block.post_state, &mut unwritten)?;
+                    self.preserve_states(&mut walk, &block)?;
+                    blocks.push(block);
                 }
             }
             for cid in references(&volume)? {
-                db.execute("INSERT OR IGNORE INTO frontier(root) VALUES(?1)", [&cid])?;
+                db.prepare_cached("INSERT OR IGNORE INTO frontier(root) VALUES(?1)")?
+                    .execute([&cid])?;
             }
-            unwritten.add(&self.lease.storage, &self.lease.read_job, [volume])?;
+            walk.unwritten
+                .add(&self.lease.storage, &self.lease.read_job, [volume])?;
+        }
+        if !walk.whole && !walk.unreached.is_empty() {
+            (walk.whole, walk.again) = (true, true);
+            db.prepare_cached("DELETE FROM states")?.execute([])?;
+            for block in header.node.as_deref().into_iter().chain(&blocks) {
+                self.preserve_states(&mut walk, block)?;
+            }
         }
         Ok(())
     }
+    /// The state a block leaves, which is its chain's once it is admitted, and
+    /// those it reads.
+    fn preserve_states(&self, walk: &mut StateWalk<'_>, block: &Block) -> Result<(), StoreError> {
+        self.preserve_state(walk, &block.post_state)?;
+        for state in [&block.prev_state, &block.parent_state] {
+            let job = self.state_job(state);
+            // The same lease holds it already, as the state another leaves.
+            if walk.again || !self.lease.state_jobs.lock().unwrap().contains(&job) {
+                self.walk_state(walk, "", state, &self.lease.read_job)?;
+            }
+        }
+        Ok(())
+    }
+    fn state_job(&self, state: &lattice_primitives::LatticeStateHeader) -> String {
+        format!("connection-state:{}:{}", state.raw_cid, self.lease.read_job)
+    }
     fn preserve_state(
         &self,
-        db: &Connection,
-        source: &Sources<'_>,
+        walk: &mut StateWalk<'_>,
         state: &lattice_primitives::LatticeStateHeader,
-        unwritten: &mut Unwritten,
     ) -> Result<(), StoreError> {
-        use super::retention::StateHeader;
-        let job = format!("connection-state:{}:{}", state.raw_cid, self.lease.read_job);
-        if !self.lease.state_jobs.lock().unwrap().insert(job.clone()) {
+        let job = self.state_job(state);
+        if !self.lease.state_jobs.lock().unwrap().insert(job.clone()) && !walk.again {
             return Ok(());
         }
+        self.walk_state(walk, &state.raw_cid, state, &job)
+    }
+    /// Leases what is held of `state` for `job`. What one `group` has gone
+    /// through it does not go through again; the unnamed one, for states only
+    /// read, leaves out what any has.
+    fn walk_state(
+        &self,
+        walk: &mut StateWalk<'_>,
+        group: &str,
+        state: &lattice_primitives::LatticeStateHeader,
+        job: &str,
+    ) -> Result<(), StoreError> {
+        use super::retention::StateHeader;
+        let StateWalk {
+            db,
+            source,
+            unwritten,
+            unreached,
+            whole,
+            ..
+        } = walk;
         let first = StateHeader::State(state.clone());
-        db.execute(
-            "INSERT OR IGNORE INTO states(state,root,header) VALUES(?1,?2,?3)",
-            params![state.raw_cid, first.cid(), serde_json::to_vec(&first)?],
-        )?;
+        db.prepare_cached("INSERT OR IGNORE INTO states(state,root,header) VALUES(?1,?2,?3)")?
+            .execute(params![group, first.cid(), serde_json::to_vec(&first)?])?;
         loop {
-            let next: Option<(String, Vec<u8>)> = db.query_row("SELECT root,header FROM states WHERE state=?1 AND done=0 ORDER BY root LIMIT 1", [&state.raw_cid], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+            let next: Option<(String, Vec<u8>)> = db.prepare_cached("SELECT root,header FROM states WHERE state=?1 AND done=0 ORDER BY root LIMIT 1")?.query_row([group], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
             let Some((cid, bytes)) = next else {
                 break;
             };
-            db.execute(
-                "UPDATE states SET done=1 WHERE state=?1 AND root=?2",
-                params![state.raw_cid, cid],
-            )?;
+            let walked = group.is_empty()
+                && db
+                    .prepare_cached("SELECT 1 FROM states WHERE root=?1 AND done=1")?
+                    .exists([&cid])?;
+            db.prepare_cached("UPDATE states SET done=1 WHERE state=?1 AND root=?2")?
+                .execute(params![group, cid])?;
+            if walked || !*whole && self.lease.storage.is_kept(&cid)? {
+                continue;
+            }
             let node: StateHeader = serde_json::from_slice(&bytes)?;
             // Each typed state edge is an independent Volume. Resolving one
             // node recreates its exact boundary even when only a containing
             // complete Volume supplied the raw bytes. Missing nodes stay absent.
-            let materialized = node.materialize(source);
+            let materialized = node.materialize(*source);
             source.check()?;
             let Ok(mut volumes) = materialized else {
                 continue;
             };
             for volume in &mut volumes {
+                for cid in volume.entries.keys() {
+                    unreached.remove(cid);
+                }
                 if let Some(existing) = self.snapshot.fetch_volume(&volume.root)? {
                     unwritten.stored.insert(volume.root.clone());
                     *volume = existing;
@@ -280,17 +355,21 @@ impl ConnectionContent {
                     *volume = source.volumes[at].clone();
                 }
             }
-            let children = node.children(source);
+            let children = node.children(*source);
             source.check()?;
             let Ok(children) = children else {
                 continue;
             };
-            unwritten.add(&self.lease.storage, &job, volumes)?;
+            unwritten.add(&self.lease.storage, job, volumes)?;
             for child in children {
-                db.execute(
+                db.prepare_cached(
                     "INSERT OR IGNORE INTO states(state,root,header) VALUES(?1,?2,?3)",
-                    params![state.raw_cid, child.cid(), serde_json::to_vec(&child)?],
-                )?;
+                )?
+                .execute(params![
+                    group,
+                    child.cid(),
+                    serde_json::to_vec(&child)?
+                ])?;
             }
         }
         Ok(())
@@ -323,6 +402,15 @@ impl NodeStorage {
         };
         self.copy_connection_state(state, &target)?;
         self.copy_state_scope(&scopes.prepared(state, block_cid, path), &target)
+    }
+    /// Whether the chain's scope holds it, which nothing leaves while all state
+    /// is kept. What it held of a state was all that there was to hold.
+    fn is_kept(&self, root: &str) -> Result<bool, StoreError> {
+        let root = BTreeSet::from([root.to_owned()]);
+        Ok(self
+            .broker
+            .not_retained(&self.retention_scopes().chain, &root)?
+            .is_empty())
     }
     /// The roots `promote_connection_state` takes over.
     pub(super) fn connection_state(
@@ -420,7 +508,8 @@ impl NodeStorage {
 
 /// Header links are canonical {rawCID: ...} wrappers. Complete Volume manifests
 /// already contain their ordinary links; only external boundaries are queued.
-/// Block predecessors are excluded so this does not walk chain history.
+/// Block predecessors are excluded so this does not walk chain history, and
+/// its states, which are gone through on their own.
 fn references(volume: &SerializedVolume) -> Result<BTreeSet<String>, StoreError> {
     fn walk(value: &CborValue, refs: &mut BTreeSet<String>) {
         match value {
@@ -433,7 +522,8 @@ fn references(volume: &SerializedVolume) -> Result<BTreeSet<String>, StoreError>
                             .any(|(key, _)| matches!(key,CborValue::Text(key) if key == name))
                     });
                 for (key, value) in entries {
-                    if matches!(key,CborValue::Text(key) if block && key == "parent") {
+                    if matches!(key,CborValue::Text(key) if block && ["parent", "parentState", "prevState", "postState"].contains(&key.as_str()))
+                    {
                         continue;
                     }
                     if matches!(key,CborValue::Text(key) if key == "rawCID" || key == "moduleCID") {
@@ -640,9 +730,15 @@ mod tests {
             };
             let lazy = lattice_primitives::LatticeStateHeader::from_cid(&state.raw_cid).unwrap();
             let mut unwritten = Unwritten::default();
-            content
-                .preserve_state(&db, &source, &lazy, &mut unwritten)
-                .unwrap();
+            let mut walk = StateWalk {
+                db: &db,
+                source: &source,
+                unwritten: &mut unwritten,
+                unreached: &mut BTreeSet::new(),
+                whole: policy != StateRetention::All,
+                again: false,
+            };
+            content.preserve_state(&mut walk, &lazy).unwrap();
             unwritten.write(&storage).unwrap();
             storage.sweep().unwrap();
             for root in &roots {
@@ -785,5 +881,136 @@ mod tests {
                 assert!(storage.fetch_volume(root).is_some(), "{policy:?}: {root}");
             }
         }
+    }
+    #[test]
+    fn state_fetched_from_below_what_is_kept_is_kept_with_the_block() {
+        for state in [StateRetention::All, StateRetention::Tip] {
+            let mut accounts = lattice_primitives::AccountState::default();
+            for i in 0..200 {
+                let key = lattice_cashew::cid_for_bytes(0x71, format!("{i}").as_bytes());
+                accounts = accounts.inserting(&key, i).unwrap();
+            }
+            let mut full = lattice_primitives::LatticeState::empty().unwrap();
+            full.account_state = Volume::new(accounts).unwrap();
+            let full = Volume::new(full).unwrap();
+            let mut volumes = serialize_recursive(&full, &()).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let bodies = BodyRetention::All;
+            let retention = RetentionPolicy { state, bodies };
+            let storage =
+                NodeStorage::open_with_retention(dir.path(), "genesis", "chain", retention);
+            let storage = Arc::new(storage.unwrap());
+            storage.cache_volumes("whole", &volumes).unwrap();
+            let header = changing_one_account(&full.raw_cid, &storage);
+            // One leaf the block does not change is missing below what is kept.
+            let post = header.node.as_deref().unwrap().post_state.raw_cid.clone();
+            let changed = serialize_recursive(&header, &()).unwrap();
+            let parents: String = volumes
+                .iter()
+                .flat_map(|v| references(v).unwrap())
+                .collect();
+            let leaf = volumes
+                .iter()
+                .position(|v| {
+                    references(v).unwrap().is_empty()
+                        && parents.matches(&v.root).count() == 1
+                        && changed.iter().all(|c| c.root != v.root)
+                })
+                .unwrap();
+            let missing = volumes.remove(leaf);
+            let roots = volumes.iter().map(|v| v.root.clone()).collect();
+            let kept = BTreeMap::from([("chain".to_owned(), roots)]);
+            storage.broker.store_retained(&volumes, &kept).unwrap();
+            storage.release_cached_volumes("whole").unwrap();
+            storage.sweep().unwrap();
+            assert!(storage.fetch_volume(&missing.root).is_none());
+
+            let snapshot = storage.preflight_snapshot().unwrap();
+            let content = ConnectionContent::new(snapshot, storage.clone(), "worker", vec![]);
+            content
+                .preserve_acquired(&header, std::slice::from_ref(&missing), &missing.entries)
+                .unwrap();
+            let level = NodeFactBatch {
+                proofs: vec![],
+                path: vec!["Nexus".into(), "child".into()],
+                facts: vec![],
+                headers: vec![],
+                volume_roots: vec![],
+                cursors: BTreeMap::new(),
+            };
+            let block = header.node.as_deref().unwrap();
+            storage
+                .atomic_fact_turn(|| storage.persist_executed_block(level, &changed, block, "log"))
+                .unwrap();
+            drop(content);
+            storage.sweep().unwrap();
+            assert!(storage.fetch_volume(&missing.root).is_some(), "{state:?}");
+            // And all the rest of the state the block leaves.
+            let left = lattice_primitives::LatticeStateHeader::from_cid(&post).unwrap();
+            let mut walk = vec![super::super::retention::StateHeader::State(left)];
+            while let Some(node) = walk.pop() {
+                assert!(storage.fetch_volume(node.cid()).is_some(), "{state:?}");
+                walk.extend(node.children(storage.as_ref()).unwrap());
+            }
+        }
+    }
+    /// cargo test --release state_walk_cost -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn state_walk_cost() {
+        for size in [1_000, 8_000] {
+            let mut accounts = lattice_primitives::AccountState::default();
+            for i in 0..size {
+                let key = lattice_cashew::cid_for_bytes(0x71, format!("{i}").as_bytes());
+                accounts = accounts.inserting(&key, i).unwrap();
+            }
+            let mut state = lattice_primitives::LatticeState::empty().unwrap();
+            state.account_state = Volume::new(accounts).unwrap();
+            let before = Volume::new(state).unwrap();
+            let volumes = serialize_recursive(&before, &()).unwrap();
+            for policy in [StateRetention::All, StateRetention::Tip] {
+                let dir = tempfile::tempdir().unwrap();
+                let bodies = BodyRetention::All;
+                let retention = RetentionPolicy {
+                    state: policy,
+                    bodies,
+                };
+                let storage =
+                    NodeStorage::open_with_retention(dir.path(), "genesis", "chain", retention);
+                let storage = Arc::new(storage.unwrap());
+                let roots = volumes.iter().map(|v| v.root.clone()).collect();
+                let scope = match policy {
+                    StateRetention::All => "chain".to_owned(),
+                    _ => storage.retention_scopes().state(&["Nexus".into()]),
+                };
+                let kept = BTreeMap::from([(scope, roots)]);
+                storage.broker.store_retained(&volumes, &kept).unwrap();
+                let start = std::time::Instant::now();
+                let content = ConnectionContent::new(
+                    storage.preflight_snapshot().unwrap(),
+                    storage.clone(),
+                    "worker",
+                    vec![],
+                );
+                content
+                    .preserve(&changing_one_account(&before.raw_cid, &storage))
+                    .unwrap();
+                eprintln!("{policy:?} {size} accounts: {:?}", start.elapsed());
+            }
+        }
+    }
+    /// As execution leaves it: only what it touched of the state is loaded.
+    fn changing_one_account(before: &str, storage: &NodeStorage) -> BlockHeader {
+        let lazy = lattice_primitives::LatticeStateHeader::from_cid(before).unwrap();
+        let mut block = execution_block(&lazy, storage);
+        let mut state = block.post_state.node.as_deref().unwrap().clone();
+        let accounts = state.account_state.resolve(storage, None).unwrap();
+        let key = lattice_cashew::cid_for_bytes(0x71, b"new");
+        let accounts = accounts.node.as_deref().unwrap();
+        let accounts = accounts.resolve_key(&key, storage).unwrap();
+        state.account_state = Volume::new(accounts.inserting(&key, 1).unwrap()).unwrap();
+        block.prev_state = lazy;
+        block.post_state = Volume::new(state).unwrap();
+        Volume::new(block).unwrap()
     }
 }

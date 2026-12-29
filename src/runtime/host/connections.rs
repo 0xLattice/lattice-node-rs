@@ -105,8 +105,9 @@ impl ConnectionTask {
             let mut volumes = self.session.volumes();
             volumes.extend(produced.volumes.iter().cloned());
             let mut entries = self.session.entries();
+            let fetched = entries.keys().cloned().collect();
             entries.extend(produced.entries.clone());
-            content.gather(header, &volumes, &entries)?;
+            content.gather(header, &volumes, &entries, &fetched)?;
         }
         Ok(verdict)
     }

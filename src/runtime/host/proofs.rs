@@ -211,12 +211,12 @@ impl DictionaryRead {
         };
         let _ = block.post_state.0.resolve(&collector, None)?;
         let root = dictionary.0.resolve(&collector, None)?;
-        let mut tree = root.node.as_ref().unwrap().as_ref().clone();
+        let tree = root.node.as_deref().unwrap();
+        let (_, held) = tree.resolve_keys(keys.iter().map(String::as_str), &collector)?;
         let mut values = BTreeMap::new();
         let mut claims = vec![];
         for key in keys {
-            tree = tree.resolve_key(key, &collector)?;
-            let value = tree.get(key)?.map(ToString::to_string);
+            let value = held.get(key).map(ToString::to_string);
             let mut claim = json!({"key":key});
             if let Some(value) = &value {
                 claim["value"] = json!(value);
@@ -266,17 +266,10 @@ impl DictionaryRead {
                 let state = block.post_state.0.resolve(self.storage.as_ref(), None)?;
                 let deposits = &state.node.as_ref().unwrap().deposit_state.0;
                 let deposits = deposits.resolve(self.storage.as_ref(), None)?;
-                let mut tree = deposits.node.as_deref().unwrap().clone();
-                let (mut present, mut absent) = (vec![], vec![]);
-                for key in &keys {
-                    tree = tree.resolve_key(key, self.storage.as_ref())?;
-                    if tree.get(key)?.is_some() {
-                        present.push(*key);
-                    } else {
-                        absent.push(*key);
-                    }
-                }
-                Ok((present, absent))
+                let deposits = deposits.node.as_deref().unwrap();
+                let (_, held) =
+                    deposits.resolve_keys(keys.iter().copied(), self.storage.as_ref())?;
+                Ok(keys.iter().partition(|key| held.contains_key(**key)))
             };
             if let Ok((present, absent)) = split() {
                 ranges.push((low, middle, present));

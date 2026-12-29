@@ -69,10 +69,8 @@ fn targeted<V: Clone + Serialize + DeserializeOwned + lattice_cashew::DagNode>(
         return Ok(());
     }
     let mut resolved = header.0.resolve(source, None)?;
-    let mut tree = resolved.node.as_deref().unwrap().clone();
-    for key in keys {
-        tree = tree.resolve_key(key, source)?;
-    }
+    let tree = resolved.node.as_deref().unwrap();
+    let (tree, _) = tree.resolve_keys(keys.iter().map(String::as_str), source)?;
     resolved.node = Some(Arc::new(tree));
     add(&Volume(resolved), roots)
 }

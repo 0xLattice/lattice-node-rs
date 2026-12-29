@@ -297,15 +297,14 @@ impl Mempool {
         source: &impl ContentSource,
     ) -> Option<BTreeMap<String, u64>> {
         let debits = Self::debits(body)?;
-        let mut balances = BTreeMap::new();
         if debits.is_empty() {
-            return Some(balances);
+            return Some(BTreeMap::new());
         }
         let header = &state.account_state.0;
         if header.encryption_info.is_some() {
             return None;
         }
-        let mut accounts: AccountState = if let Some(node) = header.node.as_deref() {
+        let accounts: AccountState = if let Some(node) = header.node.as_deref() {
             lattice_cashew::verify_content_address(&header.raw_cid, &cbor::encode(node).ok()?)
                 .ok()?;
             node.clone()
@@ -314,14 +313,11 @@ impl Mempool {
             lattice_cashew::verify_content_address(&header.raw_cid, &bytes).ok()?;
             cbor::decode(&bytes).ok()?
         };
-        for account in debits.keys() {
-            accounts = accounts.resolve_key(account, source).ok()?;
-            balances.insert(
-                account.clone(),
-                accounts.get(account).ok()?.copied().unwrap_or(0),
-            );
-        }
-        Some(balances)
+        let owners = debits.keys().map(String::as_str);
+        let (_, held) = accounts.resolve_keys(owners, source).ok()?;
+        let balance = |owner: &String| held.get(owner).copied().unwrap_or(0);
+        let balances = debits.keys().map(|owner| (owner.clone(), balance(owner)));
+        Some(balances.collect())
     }
     pub fn check(
         &self,

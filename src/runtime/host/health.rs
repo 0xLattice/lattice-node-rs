@@ -249,7 +249,7 @@ impl Host {
             .tip_advanced_at
             .map(|at| (now() as f64 / 1000. - at).max(0.));
         let mut value = health;
-        value["version"] = json!(env!("CARGO_PKG_VERSION"));
+        value["version"] = json!(crate::VERSION);
         value["startedAt"] = json!(self.started_at);
         value["sync"] = json!(sync);
         Some(value)

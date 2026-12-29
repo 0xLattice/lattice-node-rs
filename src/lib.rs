@@ -8,3 +8,5 @@ pub mod storage;
 pub mod core;
 
 pub mod runtime;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

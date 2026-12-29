@@ -711,7 +711,7 @@ async fn run(
     }
     lattice_node::log::say(&format!(
         "lattice-node {}: peers at {}, operator API at {address}",
-        env!("CARGO_PKG_VERSION"),
+        lattice_node::VERSION,
         host.overlay_addr
     ));
     println!(

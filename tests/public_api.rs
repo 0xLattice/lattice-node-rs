@@ -469,3 +469,26 @@ async fn both_health_listeners_bypass_actor_and_ordinary_rpc_capacity() {
         task.abort();
     }
 }
+
+#[tokio::test]
+async fn clients_that_never_finish_a_request_keep_no_one_out() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let limits = RateLimits {
+        listener: 0.,
+        submit: 0.,
+    };
+    let app = public_api::router(Arc::new(Backend(AtomicUsize::new(0))), limits).unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app.into_make_service()).await });
+    let mut held = vec![];
+    for _ in 0..70 {
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let start = "GET /api/chain/info HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n";
+        stream.write_all(start.as_bytes()).await.unwrap();
+        held.push(stream);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let answer = call(address, &request("GET", "/api/chain/info", "", "")).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    server.abort();
+}

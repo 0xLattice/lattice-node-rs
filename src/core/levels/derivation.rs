@@ -5,8 +5,8 @@ use crate::core::child_proofs::{ChildDerivation, ChildDeriveJob};
 
 impl ChildChainCore {
     /// Reconsider arrivals even when the parent revision did not change. A parent
-    /// revision change also revisits held/pending/waiting children, including
-    /// side branches, so new upstream work is attributed at its committed child.
+    /// revision change also revisits pending and waiting children, and those the
+    /// blocks weighed there commit, on side branches too. The first visits all.
     pub fn schedule_derivations(&mut self, parent: &ChainTree, arrived: &[String]) {
         let path = self.tree.context().unwrap().path();
         if parent
@@ -17,14 +17,24 @@ impl ChildChainCore {
         }
         let directory = path.last().unwrap().clone();
         let mut children: BTreeSet<String> = arrived.iter().cloned().collect();
-        if self.derivation_parent_revision != Some(parent.current_revision()) {
-            self.derivation_parent_revision = Some(parent.current_revision());
+        let visited = self
+            .derivation_parent_revision
+            .replace(parent.current_revision());
+        if visited != Some(parent.current_revision()) {
             children.extend(self.pending.entries().keys().cloned());
             children.extend(self.proofs.awaiting.keys().cloned());
-            let mut frontier = self.tree.genesis_roots();
-            while let Some(cid) = frontier.pop() {
-                frontier.extend(self.tree.children(&cid));
-                children.insert(cid);
+            if visited.is_some() {
+                children.extend(parent.weighed().iter().filter_map(|carrier| {
+                    parent
+                        .recorded_child_commitments(carrier)?
+                        .remove(&directory)
+                }));
+            } else {
+                let mut frontier = self.tree.genesis_roots();
+                while let Some(cid) = frontier.pop() {
+                    frontier.extend(self.tree.children(&cid));
+                    children.insert(cid);
+                }
             }
         }
         for cid in children {

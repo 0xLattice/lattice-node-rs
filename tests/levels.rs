@@ -276,7 +276,7 @@ fn child_parent_wake_durability_and_rehosting() {
             .bodies
             .is_empty()
     );
-    let turns = levels.parent_advanced(&root_core, i64::MAX).unwrap();
+    let turns = levels.parent_advanced(&mut root_core, i64::MAX).unwrap();
     assert_eq!(turns.len(), 1);
     assert!(
         turns[0]

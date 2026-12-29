@@ -14,12 +14,40 @@ impl ContentSource for ReadSource<'_> {
         Ok(bytes)
     }
 }
+pub(super) fn answer(read: anyhow::Result<Option<Value>>) -> (u16, Value) {
+    match read {
+        Ok(Some(value)) => (200, value),
+        Ok(None) => missing(),
+        Err(e) if e.downcast_ref::<lattice_cashew::Error>().is_some() => missing(),
+        Err(e) => error(e),
+    }
+}
+pub(super) fn parameters(query: &str) -> BTreeMap<String, String> {
+    let mut parameters = BTreeMap::new();
+    for (k, v) in form_urlencoded::parse(query.as_bytes()) {
+        parameters.entry(k.into_owned()).or_insert(v.into_owned());
+    }
+    parameters
+}
 fn missing() -> (u16, Value) {
     (404, json!({"error":"not found"}))
 }
 fn optional(value: &mut Value, key: &str, input: Option<Value>) {
     if let Some(input) = input {
         value[key] = input;
+    }
+}
+impl NodeStorage {
+    /// A block, from its header record once its body is no longer kept.
+    pub(super) fn block(&self, cid: &str) -> anyhow::Result<Block> {
+        match Header::<Block>::from_cid(cid)?.resolve(self, None) {
+            Ok(header) => Ok(header.node.as_deref().unwrap().clone()),
+            Err(error @ lattice_cashew::Error::MissingContent(_)) => {
+                let kept = self.journal().header(cid)?;
+                Ok(kept.map(|(block, _)| block).ok_or(error)?)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 }
 impl Host {
@@ -32,29 +60,33 @@ impl Host {
         {
             return None;
         }
-        let mut params = BTreeMap::new();
-        for (k, v) in form_urlencoded::parse(query.as_bytes()) {
-            params.entry(k.into_owned()).or_insert(v.into_owned());
+        // A mistyped name is no empty account, and nothing that is merely gone.
+        let named = [
+            "/accounts/",
+            "/api/state/account/",
+            "/transactions/",
+            "/api/transaction/",
+            "/api/block/",
+        ]
+        .iter()
+        .find_map(|start| path.strip_prefix(start))
+        .map(|rest| rest.split_once('/').map_or(rest, |(id, _)| id))
+        .filter(|id| {
+            *id != "latest" && !(path.starts_with("/api/block/") && id.parse::<u64>().is_ok())
+        });
+        if named.is_some_and(|id| lattice_cashew::canonical_cid(id).is_err()) {
+            return Some(error("malformed CID"));
         }
-        if path != "/api/receipt-state" && params.get("chainPath").is_some_and(|p| p != "Nexus") {
+        let params = parameters(query);
+        if params.get("chainPath").is_some_and(|p| p != "Nexus") {
             let chain = params["chainPath"]
                 .split('/')
                 .filter(|p| !p.is_empty())
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
-            return Some(match self.child_read(path, &params, &chain) {
-                Ok(Some(v)) => (200, v),
-                Ok(None) => missing(),
-                Err(_) => missing(),
-            });
+            return Some(answer(self.child_read(path, &params, &chain)));
         }
-        let result = self.read_value(path, &params);
-        Some(match result {
-            Ok(Some(value)) => (200, value),
-            Ok(None) => missing(),
-            Err(e) if e.downcast_ref::<lattice_cashew::Error>().is_some() => missing(),
-            Err(e) => error(e),
-        })
+        Some(answer(self.read_value(path, &params)))
     }
     /// The block `from` and its ancestors, newest first, each with a few
     /// proofs of its work, for a reader that checks a chain's work itself.
@@ -73,7 +105,7 @@ impl Host {
         let mut next = tree.contains(from).then_some(from.as_str());
         let journal = self.storage.journal();
         let mut headers = vec![];
-        for _ in 0..limit(q, 25, 25)?.max(1) {
+        for _ in 0..limit(q, 25, 25)? {
             let Some(cid) = next else { break };
             let Some(bytes) = journal.header_block_bytes(cid)? else {
                 next = None;
@@ -139,9 +171,6 @@ impl Host {
             Ok(Some((balance, nonce)))
         };
         match path {
-            "/api/deposits" | "/api/deposit-state" | "/api/receipt-state" => {
-                self.dictionary_read(path, q)
-            }
             "/api/peers" => {
                 let peers = self
                     .network
@@ -209,8 +238,8 @@ impl Host {
                         break;
                     }
                     current -= 1;
-                    if let Some(cid) = self.canonical_at(current)
-                        && let Some(mut view) = self.block_view(&cid, false)?
+                    if let Some(cid) = self.chain.tree().ancestor_at(tip, current)
+                        && let Ok(Some(mut view)) = self.block_view(cid, false)
                     {
                         view.as_object_mut().unwrap().remove("rewardCredited");
                         blocks.push(view);
@@ -266,10 +295,10 @@ impl Host {
                 let id = p.trim_start_matches("/api/block/");
                 if !id.contains('/') {
                     let cid = if let Ok(height) = id.parse::<u64>() {
-                        let Some(cid) = self.canonical_at(height) else {
+                        let Some(cid) = self.chain.tree().ancestor_at(tip, height) else {
                             return Ok(None);
                         };
-                        cid
+                        cid.to_owned()
                     } else {
                         id.into()
                     };
@@ -369,12 +398,8 @@ impl Host {
             return Ok(None);
         };
         let source = ReadSource(self.storage.as_ref());
-        let mut genesis = tip;
-        while let Some(parent) = tree.parent(genesis) {
-            genesis = parent;
-        }
+        let genesis = tree.ancestor_at(tip, 0).unwrap_or(tip);
         match route {
-            "/api/deposits" | "/api/deposit-state" => self.dictionary_read(route, q),
             "/api/chain/info" => Ok(Some(self.finality.decorate_info(path,
                 json!({"chain":path,"genesisHash":genesis,"height":tree.height(tip).unwrap_or(0).to_string(),"tipCID":tip,"minRelayFee":self.mining.state().mempool().limits().min_relay_fee.to_string(),"acceptsSubmit":mining.is_some()}),
             ))),
@@ -438,23 +463,17 @@ impl Host {
                     .transpose()?
                     .unwrap_or(height.saturating_add(1))
                     .min(height.saturating_add(1));
-                let mut at = Some(tip);
                 let mut blocks = vec![];
                 let mut last = before;
-                while let Some(cid) = at {
-                    let h = tree.height(cid).unwrap();
-                    if h < before
-                        && blocks.len() < n
-                        && let Some(mut value) = self.level_block_view(tree, cid, false)?
+                for _ in 0..n {
+                    let Some(h) = last.checked_sub(1) else { break };
+                    last = h;
+                    if let Some(cid) = tree.ancestor_at(tip, h)
+                        && let Ok(Some(mut value)) = self.level_block_view(tree, cid, false)
                     {
                         value.as_object_mut().unwrap().remove("rewardCredited");
                         blocks.push(value);
-                        last = h;
                     }
-                    if blocks.len() >= n {
-                        break;
-                    }
-                    at = tree.parent(cid);
                 }
                 let mut value = json!({"blocks":blocks});
                 if last > 0 {
@@ -487,16 +506,10 @@ impl Host {
                 }
                 let mut cid = id;
                 if let Ok(height) = id.parse::<u64>() {
-                    cid = tip;
-                    while tree.height(cid).is_some_and(|h| h > height) {
-                        let Some(parent) = tree.parent(cid) else {
-                            return Ok(None);
-                        };
-                        cid = parent;
-                    }
-                    if tree.height(cid) != Some(height) {
+                    let Some(at) = tree.ancestor_at(tip, height) else {
                         return Ok(None);
-                    }
+                    };
+                    cid = at;
                 }
                 self.level_block_view(tree, cid, true)
             }
@@ -507,7 +520,11 @@ impl Host {
                     .strip_prefix("/accounts/")
                     .or_else(|| route.strip_prefix("/api/state/account/"))
                     .unwrap();
-                let cid = q.get("block").map(String::as_str).unwrap_or(tip);
+                let cid = match q.get("block") {
+                    Some(cid) => cid.as_str(),
+                    None if route.starts_with("/accounts/") => anyhow::bail!("missing block"),
+                    None => tip,
+                };
                 if !tree.is_executed(cid) {
                     return Ok(None);
                 }
@@ -562,19 +579,6 @@ impl Host {
             };
             (core.tree(), mining.core.state().tip_cid())
         };
-        let canonical_at = |height: u64| -> Option<String> {
-            let mut at = tip_cid;
-            loop {
-                let h = graph.height(at)?;
-                if h == height {
-                    return Some(at.into());
-                }
-                if h < height {
-                    return None;
-                }
-                at = graph.parent(at)?;
-            }
-        };
         let Some(signer) = body.signers.first() else {
             return Ok(None);
         };
@@ -602,19 +606,19 @@ impl Host {
         let mut high = tip.height;
         while low < high {
             let middle = low + (high - low) / 2;
-            let Some(hash) = canonical_at(middle) else {
+            let Some(hash) = graph.ancestor_at(tip_cid, middle) else {
                 return Ok(None);
             };
-            if next_nonce(&self.block(&hash)?)? > body.nonce {
+            if next_nonce(&self.block(hash)?)? > body.nonce {
                 high = middle;
             } else {
                 low = middle + 1;
             }
         }
-        let Some(hash) = canonical_at(high) else {
+        let Some(hash) = graph.ancestor_at(tip_cid, high) else {
             return Ok(None);
         };
-        let block = self.block(&hash)?;
+        let block = self.block(hash)?;
         let transactions = block.transactions.resolve(&source, None)?;
         let tree = transactions.node.as_ref().unwrap();
         let entries = tree
@@ -623,20 +627,7 @@ impl Host {
         Ok(entries
             .iter()
             .any(|(_, tx)| tx.0.raw_cid == cid)
-            .then_some((high, hash, block.timestamp)))
-    }
-    pub(super) fn canonical_at(&self, height: u64) -> Option<String> {
-        let mut at = self.mining.state().tip_cid();
-        loop {
-            let h = self.chain.tree().height(at)?;
-            if h == height {
-                return Some(at.into());
-            }
-            if h < height {
-                return None;
-            }
-            at = self.chain.tree().parent(at)?;
-        }
+            .then_some((high, hash.to_owned(), block.timestamp)))
     }
     fn block_view(&self, cid: &str, full: bool) -> anyhow::Result<Option<Value>> {
         self.level_block_view(self.chain.tree(), cid, full)
@@ -700,10 +691,15 @@ impl Host {
         Ok(Some(value))
     }
 }
-fn limit(q: &BTreeMap<String, String>, default: usize, cap: usize) -> anyhow::Result<usize> {
-    Ok(q.get("limit")
-        .map(|s| s.parse::<usize>())
-        .transpose()?
-        .unwrap_or(default)
-        .min(cap))
+pub(super) fn limit(
+    q: &BTreeMap<String, String>,
+    default: usize,
+    cap: usize,
+) -> anyhow::Result<usize> {
+    let limit = match q.get("limit") {
+        Some(limit) => limit.parse()?,
+        None => default,
+    };
+    anyhow::ensure!(limit > 0, "limit must be positive");
+    Ok(limit.min(cap))
 }

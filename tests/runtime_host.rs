@@ -275,9 +275,16 @@ async fn root_reads_operator_pins_binary_archive_and_credit_survive_restart() {
     assert_eq!(lattice_cashew::cid_for_bytes(0x71, &bytes), cid);
     assert_eq!(header["proofs"], json!([]));
     assert!(page.get("next").is_none());
+    let (code, _) = host
+        .handle
+        .request("/api/state/account/mistyped", Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(code, 400);
+    let unused = lattice_cashew::cid_for_bytes(0x71, b"nobody");
     let (code, account) = host
         .handle
-        .request("/api/state/account/absent", Value::Null)
+        .request(&format!("/api/state/account/{unused}"), Value::Null)
         .await
         .unwrap();
     assert_eq!(code, 200);

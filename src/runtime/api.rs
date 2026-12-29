@@ -609,6 +609,21 @@ pub(super) async fn serve_with_submit(
             "root host does not accept route queries",
         );
     }
+    let uri = request.uri().clone();
+    let maximum_body = if path == "/pins" {
+        LARGEST_BODY
+    } else {
+        1 << 20
+    };
+    // Read before it takes a slot: a client may be slow to send it, or never do.
+    let bytes = if expected == Method::GET {
+        Default::default()
+    } else {
+        match body(request.into_body(), maximum_body).await {
+            Ok(bytes) => bytes,
+            Err((status, why)) => return error(status, why),
+        }
+    };
     let Ok(_permit) = slots.try_acquire() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "RPC busy");
     };
@@ -633,7 +648,7 @@ pub(super) async fn serve_with_submit(
         };
     }
     if path == "/volumes" {
-        let mut response = super::volume_batch::serve(backend, request.uri().query()).await;
+        let mut response = super::volume_batch::serve(backend, uri.query()).await;
         if method == Method::HEAD {
             *response.body_mut() = Body::empty();
         }
@@ -672,21 +687,10 @@ pub(super) async fn serve_with_submit(
     } else if method == Method::DELETE {
         format!("DELETE {path}")
     } else {
-        request
-            .uri()
-            .path_and_query()
+        uri.path_and_query()
             .map(|p| p.as_str())
             .unwrap_or(&path)
             .to_owned()
-    };
-    let maximum_body = if path == "/pins" {
-        LARGEST_BODY
-    } else {
-        1 << 20
-    };
-    let bytes = match body(request.into_body(), maximum_body).await {
-        Ok(bytes) => bytes,
-        Err((status, why)) => return error(status, why),
     };
     let body = if bytes.is_empty() {
         json!({})

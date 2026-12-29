@@ -19,7 +19,7 @@ impl Host {
         }
     }
     pub(super) fn wake_children(&mut self) -> anyhow::Result<()> {
-        for (path, effects) in self.levels.parent_advanced(&self.chain, now())? {
+        for (path, effects) in self.levels.parent_advanced(&mut self.chain, now())? {
             self.queue.push_back(Work::Child(path, effects));
         }
         self.refresh_child_mining()?;

@@ -2,7 +2,7 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use lattice_cashew::{ContentSource, VolumeMerkleDictionary};
-use lattice_primitives::{DepositKey, LatticeState, ReceiptKey};
+use lattice_primitives::{DepositKey, ReceiptKey};
 use std::cell::RefCell;
 struct Collector<'a> {
     source: &'a NodeStorage,
@@ -39,39 +39,66 @@ fn deposit_key(key: &str) -> Option<DepositKey> {
         nonce: parts[2].parse().ok()?,
     })
 }
+/// A read of what a chain's tip state holds. A page of it takes many reads of the
+/// disk, so it runs beside the host, on the graph as it was.
+pub(super) struct DictionaryRead {
+    storage: Arc<NodeStorage>,
+    graph: lattice_block_tree::ChainTree,
+    tip: String,
+    chain_path: Vec<String>,
+    path: String,
+    query: BTreeMap<String, String>,
+}
 impl Host {
-    pub(super) fn dictionary_read(
-        &self,
-        path: &str,
-        q: &BTreeMap<String, String>,
-    ) -> anyhow::Result<Option<Value>> {
-        let requested = q.get("chainPath").map(String::as_str).unwrap_or("Nexus");
+    /// Such a read, unless the route is another. None for a chain not hosted.
+    pub(super) fn dictionary_read(&self, route: &str) -> Option<Option<DictionaryRead>> {
+        let (path, query) = route.split_once('?').unwrap_or((route, ""));
+        if !matches!(
+            path,
+            "/api/deposits" | "/api/deposit-state" | "/api/receipt-state"
+        ) {
+            return None;
+        }
+        let query = reads::parameters(query);
+        let requested = query.get("chainPath").map_or("Nexus", String::as_str);
         let mut chain_path = requested
             .split('/')
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .collect::<Vec<_>>();
         if path == "/api/receipt-state" {
-            if chain_path.len() < 2 {
-                return Ok(None);
-            }
             chain_path.pop();
         }
         let (graph, tip) = if chain_path == ["Nexus"] {
             (self.chain.tree(), self.mining.state().tip_cid())
         } else {
-            let Some(core) = self.levels.get(&chain_path) else {
-                return Ok(None);
-            };
-            let Some(mining) = self.child_mining.get(&chain_path) else {
-                return Ok(None);
+            let hosted = self
+                .levels
+                .get(&chain_path)
+                .zip(self.child_mining.get(&chain_path));
+            let Some((core, mining)) = hosted else {
+                return Some(None);
             };
             (core.tree(), mining.core.state().tip_cid())
         };
-        let block = self.block(tip)?;
+        Some(Some(DictionaryRead {
+            storage: self.storage.clone(),
+            graph: graph.clone(),
+            tip: tip.into(),
+            path: path.into(),
+            chain_path,
+            query,
+        }))
+    }
+}
+impl DictionaryRead {
+    pub(super) fn answer(&self) -> anyhow::Result<Option<Value>> {
+        let (graph, tip, q) = (&self.graph, self.tip.as_str(), &self.query);
+        let chain_path = &self.chain_path;
+        let block = self.storage.block(tip)?;
         let state = block.post_state.0.resolve(self.storage.as_ref(), None)?;
         let state = state.node.as_ref().unwrap();
-        match path {
+        match self.path.as_str() {
             "/api/deposit-state" => {
                 let key = q
                     .get("key")
@@ -96,7 +123,7 @@ impl Host {
                     .ok_or_else(|| anyhow::anyhow!("missing chain path"))?;
                 let parts: Vec<String> = destination.split('/').map(str::to_owned).collect();
                 if parts.len() != chain_path.len() + 1
-                    || parts[..parts.len() - 1] != chain_path
+                    || parts[..parts.len() - 1] != chain_path[..]
                     || lattice_primitives::ChainRuntimeContext::new(parts.clone(), None).is_err()
                 {
                     return Ok(None);
@@ -131,12 +158,7 @@ impl Host {
                 Ok(Some(response))
             }
             "/api/deposits" => {
-                let limit = q
-                    .get("limit")
-                    .map(|s| s.parse::<usize>())
-                    .transpose()?
-                    .unwrap_or(100)
-                    .min(100);
+                let limit = reads::limit(q, 100, 100)?;
                 let after = q.get("after").map(String::as_str);
                 let root = state.deposit_state.0.resolve(self.storage.as_ref(), None)?;
                 let scanned = root.node.as_ref().unwrap().bounded_keys_and_values(
@@ -149,17 +171,18 @@ impl Host {
                 let keys = entries.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>();
                 let (proof, _) =
                     self.dictionary_proof::<u64>(&block, "deposits", &state.deposit_state, &keys)?;
+                let listed: Vec<_> = entries
+                    .iter()
+                    .filter(|(_, amount)| *amount > 0)
+                    .filter_map(|(raw, amount)| Some((raw.as_str(), amount, deposit_key(raw)?)))
+                    .collect();
+                let keys = listed.iter().map(|(raw, ..)| *raw).collect();
+                let placed = self.deposit_inclusions(keys, block.height, graph, tip);
                 let mut deposits = vec![];
-                for (raw, amount) in &entries {
-                    if *amount == 0 {
-                        continue;
-                    }
-                    let Some(key) = deposit_key(raw) else {
-                        continue;
-                    };
+                for (raw, amount, key) in listed {
                     let mut row = json!({"key":raw,"demander":key.demander,"amountDemanded":key.amount_demanded.to_string(),"nonce":key.nonce.to_string(),"amountDeposited":amount.to_string()});
-                    if let Some((height, cid)) =
-                        self.deposit_inclusion(raw, block.height, graph, tip)?
+                    if let Some(height) = placed.get(raw)
+                        && let Some(cid) = graph.ancestor_at(tip, *height)
                     {
                         row["blockHeight"] = json!(height.to_string());
                         row["blockHash"] = json!(cid);
@@ -214,48 +237,52 @@ impl Host {
             values,
         ))
     }
-    fn deposit_inclusion(
+    /// The height that first holds each of `keys`, all held at `tip`. A deposit's
+    /// key is never removed, so each height read halves the range of every key
+    /// still sought in it. One that this node cannot place is left out.
+    fn deposit_inclusions<'a>(
         &self,
-        key: &str,
+        keys: Vec<&'a str>,
         tip_height: u64,
         graph: &lattice_block_tree::ChainTree,
         tip: &str,
-    ) -> anyhow::Result<Option<(u64, String)>> {
-        let canonical_at = |height: u64| -> Option<String> {
-            let mut at = tip;
-            loop {
-                let h = graph.height(at)?;
-                if h == height {
-                    return Some(at.into());
-                }
-                if h < height {
-                    return None;
-                }
-                at = graph.parent(at)?;
+    ) -> BTreeMap<&'a str, u64> {
+        let mut placed = BTreeMap::new();
+        let mut ranges = vec![(0, tip_height, keys)];
+        while let Some((low, high, keys)) = ranges.pop() {
+            if keys.is_empty() {
+                continue;
             }
-        };
-        let mut low = 0;
-        let mut high = tip_height;
-        while low < high {
+            if low == high {
+                placed.extend(keys.into_iter().map(|key| (key, high)));
+                continue;
+            }
             let middle = low + (high - low) / 2;
-            let Some(cid) = canonical_at(middle) else {
-                return Ok(None);
+            let split = || -> anyhow::Result<(Vec<&'a str>, Vec<&'a str>)> {
+                let cid = graph
+                    .ancestor_at(tip, middle)
+                    .ok_or_else(|| anyhow::anyhow!("no block at {middle}"))?;
+                let block = self.storage.block(cid)?;
+                let state = block.post_state.0.resolve(self.storage.as_ref(), None)?;
+                let deposits = &state.node.as_ref().unwrap().deposit_state.0;
+                let deposits = deposits.resolve(self.storage.as_ref(), None)?;
+                let mut tree = deposits.node.as_deref().unwrap().clone();
+                let (mut present, mut absent) = (vec![], vec![]);
+                for key in &keys {
+                    tree = tree.resolve_key(key, self.storage.as_ref())?;
+                    if tree.get(key)?.is_some() {
+                        present.push(*key);
+                    } else {
+                        absent.push(*key);
+                    }
+                }
+                Ok((present, absent))
             };
-            let block = self.block(&cid)?;
-            let state = block.post_state.0.resolve(self.storage.as_ref(), None)?;
-            let state: &LatticeState = state.node.as_ref().unwrap();
-            let deposits = state.deposit_state.0.resolve(self.storage.as_ref(), None)?;
-            let tree = deposits
-                .node
-                .as_ref()
-                .unwrap()
-                .resolve_key(key, self.storage.as_ref())?;
-            if tree.get(key)?.is_some() {
-                high = middle
-            } else {
-                low = middle + 1
+            if let Ok((present, absent)) = split() {
+                ranges.push((low, middle, present));
+                ranges.push((middle + 1, high, absent));
             }
         }
-        Ok(canonical_at(high).map(|cid| (high, cid)))
+        placed
     }
 }

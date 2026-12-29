@@ -232,6 +232,8 @@ struct Host {
     last_ledger_save: std::time::Instant,
     fetches: BTreeMap<u64, Fetch>,
     announced: transactions::TransactionFetches,
+    /// How many of these run at once.
+    dictionary_reads: Arc<tokio::sync::Semaphore>,
     served: BTreeMap<u64, (PeerId, u64)>,
     replies: BTreeMap<u64, oneshot::Sender<(u16, Value)>>,
     child_build_replies: BTreeMap<u64, Vec<String>>,
@@ -459,6 +461,7 @@ async fn start_inner(
         last_ledger_save: std::time::Instant::now(),
         fetches: BTreeMap::new(),
         announced: Default::default(),
+        dictionary_reads: Arc::new(tokio::sync::Semaphore::new(4)),
         served: BTreeMap::new(),
         replies: BTreeMap::new(),
         child_build_replies: BTreeMap::new(),
@@ -532,14 +535,7 @@ impl Host {
     }
     /// A block without what it links to. Its header record outlives its body.
     fn block(&self, cid: &str) -> anyhow::Result<Block> {
-        match Header::<Block>::from_cid(cid)?.resolve(self.storage.as_ref(), None) {
-            Ok(header) => Ok(header.node.as_deref().unwrap().clone()),
-            Err(error @ lattice_cashew::Error::MissingContent(_)) => {
-                let kept = self.storage.journal().header(cid)?;
-                Ok(kept.map(|(block, _)| block).ok_or(error)?)
-            }
-            Err(error) => Err(error.into()),
-        }
+        self.storage.block(cid)
     }
     fn transactions(&self, cid: &str) -> anyhow::Result<Vec<Transaction>> {
         Ok(lattice_validation::resolve_transaction_content(
@@ -1305,6 +1301,20 @@ impl Host {
                     let _ = reply.send(error(e));
                 }
             }
+            return Ok(());
+        }
+        if let Some(read) = self.dictionary_read(&route) {
+            let turns = self.dictionary_reads.clone();
+            tokio::spawn(async move {
+                let _turn = turns.acquire_owned().await;
+                if !reply.is_closed() {
+                    let answer = move || {
+                        let found = read.map_or(Ok(None), |read| read.answer());
+                        let _ = reply.send(reads::answer(found));
+                    };
+                    let _ = tokio::task::spawn_blocking(answer).await;
+                }
+            });
             return Ok(());
         }
         if let Some(response) = self.read(&route) {

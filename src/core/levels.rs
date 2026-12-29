@@ -500,7 +500,12 @@ impl ChildChainCore {
         }
         let directory = context.path().last().unwrap().clone();
         let mut next = self.tree.clone();
-        next.apply_parent_run(parent, &directory, None, &BTreeSet::new())?;
+        next.apply_parent_run(
+            parent,
+            &directory,
+            Some(parent.weighed()),
+            self.tree.weighed(),
+        )?;
         let answered: Vec<_> = self
             .bodies
             .awaiting_parent
@@ -605,7 +610,7 @@ impl HostedLevels {
     }
     pub fn parent_advanced(
         &mut self,
-        root: &RootChainCore,
+        root: &mut RootChainCore,
         now: i64,
     ) -> Result<Vec<(Vec<String>, ChainEffects)>, StoreError> {
         let mut effects = vec![];
@@ -624,6 +629,10 @@ impl HostedLevels {
             if !turn.sync.is_empty() || !turn.bodies.is_empty() || !turn.headers.is_empty() {
                 effects.push((path, turn));
             }
+        }
+        root.tree.runs_taken();
+        for child in self.children.values_mut() {
+            child.tree.runs_taken();
         }
         Ok(effects)
     }

@@ -1006,7 +1006,7 @@ dependencies = [
 
 [[package]]
 name = "lattice-node"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1019,6 +1019,7 @@ dependencies = [
  "hex",
  "hyper",
  "hyper-util",
+ "imbl",
  "ivy",
  "ivy-core",
  "ivy-tally",

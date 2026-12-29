@@ -1,6 +1,6 @@
 [package]
 name = "lattice-node"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 license-file = "LICENSE"
 publish = false
@@ -23,6 +23,7 @@ ed25519-dalek = {version = "2", features = ["rand_core"]}
 rand_core = {version = "0.6", features = ["getrandom"]}
 hex = "0.4"
 anyhow = "1"
+imbl = "7"
 lattice-pow = {path = "../lattice-rs/crates/lattice-pow"}
 lattice-validation = {path = "../lattice-rs/crates/lattice-validation"}
 lattice-block-tree = {path = "../lattice-rs/crates/lattice-block-tree"}

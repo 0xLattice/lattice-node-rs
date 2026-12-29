@@ -311,7 +311,7 @@ fn child_parent_wake_durability_and_rehosting() {
         .run_connection(&job, root_core.tree(), i64::MAX)
         .unwrap();
     assert!(child_core.tree().is_executed(cid));
-    let entries = child_core.sync().log.entries().to_vec();
+    let entries = child_core.sync().log.entries().clone();
     assert!(!entries.is_empty());
     let nested = vec!["Nexus".into(), "Alpha".into(), "Beta".into()];
     levels
@@ -348,7 +348,7 @@ fn child_parent_wake_durability_and_rehosting() {
         lattice_primitives::content_id(&served[0].block).unwrap(),
         cid
     );
-    assert_eq!(restored.sync().log.entries(), entries);
+    assert_eq!(*restored.sync().log.entries(), entries);
     assert!(
         !storage
             .journal()

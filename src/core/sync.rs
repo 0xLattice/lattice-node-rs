@@ -87,20 +87,20 @@ pub enum SyncMessage {
     },
     Headers(HeadersResponse),
 }
-/// Append-only verifiable-object log. Unlike the Swift bitset implementation,
-/// this first Rust port retains deduplication IDs by value (same semantics).
+/// Append-only verifiable-object log. Its copies share what they have in
+/// common: a sync turn works on one.
 #[derive(Debug, Clone)]
 pub struct WeighLog {
     pub id: String,
-    entries: Vec<LogEntry>,
-    members: BTreeSet<LogEntry>,
+    entries: imbl::Vector<LogEntry>,
+    members: imbl::OrdSet<LogEntry>,
 }
 impl WeighLog {
     pub fn new(id: impl Into<String>) -> Self {
         Self {
             id: id.into(),
-            entries: vec![],
-            members: BTreeSet::new(),
+            entries: imbl::Vector::new(),
+            members: imbl::OrdSet::new(),
         }
     }
     pub fn restoring(
@@ -113,7 +113,7 @@ impl WeighLog {
         }
         Ok(log)
     }
-    pub fn entries(&self) -> &[LogEntry] {
+    pub fn entries(&self) -> &imbl::Vector<LogEntry> {
         &self.entries
     }
     pub fn count(&self) -> u64 {
@@ -126,10 +126,10 @@ impl WeighLog {
         if entry.kind == LogKind::Header && entry.cid != entry.block {
             return Err("header entry must name its own block");
         }
-        if !self.members.insert(entry.clone()) {
+        if self.members.insert(entry.clone()).is_some() {
             return Ok(false);
         }
-        self.entries.push(entry);
+        self.entries.push_back(entry);
         Ok(true)
     }
     /// The first entry always fits, even if it exceeds the byte budget.
